@@ -1,0 +1,402 @@
+from sqlalchemy import select
+from telegram import (
+    Bot,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
+from telegram.ext import ContextTypes
+
+from app.ai.embeddings import retrieve_context
+from app.core.catalog import (
+    PAGE_SIZE,
+    find_named_products,
+    format_product,
+    list_categories,
+    list_products_by_ids,
+    list_products_page,
+)
+from app.core.conversation import handle_user_message, start_conversation
+from app.db.base import SessionLocal
+from app.db.models import (
+    Conversation,
+    ConversationMode,
+    Event,
+    EventType,
+    Faq,
+    Message,
+    MessageRole,
+    Product,
+    Shop,
+)
+
+LIST_ALL_TARGET_KEYWORDS = ("محصول", "کالا")
+LIST_ALL_QUANTIFIER_KEYWORDS = ("همه", "تمام", "کل", "لیست", "چیا")
+LIST_ALL_QUESTION_KEYWORDS = ("چه", "چی")
+LIST_ALL_HAVE_KEYWORDS = ("دارید", "دارین", "داری", "دارد")
+CATEGORY_KEYWORDS = ("دسته بندی", "دسته‌بندی", "دسته‌ها", "دسته ها")
+SPECIFIC_PRODUCT_MARKERS = (
+    "این محصول",
+    "این کالا",
+    "همین محصول",
+    "همون محصول",
+    "آن محصول",
+    "اون محصول",
+    "این یکی",
+)
+FAQ_LIST_KEYWORDS = ("سوالات متداول", "سوال متداول", "سوالات پرتکرار", "faq")
+PHOTO_REQUEST_KEYWORDS = ("عکس", "تصویر", "فوتو")
+PLURAL_REFERENCE_KEYWORDS = (
+    "دوتا",
+    "دو تا",
+    "سه‌تا",
+    "سه تا",
+    "چندتا",
+    "چند تا",
+    "هردو",
+    "هر دو",
+    "همشون",
+    "همه‌شون",
+    "همه شون",
+)
+
+
+def resolve_start_payload(session, payload: str | None) -> tuple[Shop | None, Product | None]:
+    if not payload:
+        return None, None
+
+    if "__" in payload:
+        shop_slug, product_slug = payload.split("__", 1)
+        shop = session.scalar(select(Shop).where(Shop.slug == shop_slug))
+        if not shop:
+            return None, None
+        product = session.scalar(
+            select(Product).where(Product.shop_id == shop.id, Product.slug == product_slug)
+        )
+        return shop, product
+
+    shop = session.scalar(select(Shop).where(Shop.slug == payload))
+    return shop, None
+
+
+def _get_current_conversation(session, telegram_user_id: int) -> Conversation | None:
+    return session.scalar(
+        select(Conversation)
+        .where(Conversation.telegram_user_id == telegram_user_id)
+        .order_by(Conversation.created_at.desc())
+    )
+
+
+def _is_list_all_intent(text: str) -> bool:
+    if any(marker in text for marker in SPECIFIC_PRODUCT_MARKERS):
+        return False  # e.g. "این محصول چی داره؟" is about one item, not the whole catalog
+
+    if any(k in text for k in CATEGORY_KEYWORDS):
+        return True  # explicit ask for categories always shows the real, admin-defined list
+
+    has_target = any(k in text for k in LIST_ALL_TARGET_KEYWORDS)
+    if not has_target:
+        return False
+
+    has_quantifier = any(k in text for k in LIST_ALL_QUANTIFIER_KEYWORDS)
+    has_question_have = any(q in text for q in LIST_ALL_QUESTION_KEYWORDS) and any(
+        h in text for h in LIST_ALL_HAVE_KEYWORDS
+    )
+    return has_quantifier or has_question_have
+
+
+def _is_faq_list_intent(text: str) -> bool:
+    return any(k in text.lower() for k in FAQ_LIST_KEYWORDS)
+
+
+def _is_photo_request_intent(text: str) -> bool:
+    return any(k in text for k in PHOTO_REQUEST_KEYWORDS)
+
+
+def _resolve_active_products(
+    session, conversation: Conversation, shop: Shop, user_text: str
+) -> list[Product]:
+    """Finds the product(s) the customer is most likely asking about: the pinned product in
+    sales mode; otherwise, in consultation mode, every product named directly in this message
+    (e.g. "عکس این دو تا هدفونو بفرست" naming two models by title) takes priority. A plural
+    reference with nothing named ("هردو", "این دوتا") falls back to whichever products were
+    recently shown, since that is what "these two" refers to; a singular reference (or no cue at
+    all) falls back to just the single last-discussed product, as before. Only runs a semantic
+    search on the request text itself when nothing else matched."""
+    if conversation.mode == ConversationMode.sales:
+        product = session.get(Product, conversation.product_id)
+        return [product] if product else []
+
+    all_products = session.scalars(select(Product).where(Product.shop_id == shop.id)).all()
+    named_products = find_named_products(all_products, user_text)
+    if named_products:
+        return named_products
+
+    recent_ids = conversation.state.get("recent_product_ids") or []
+    recent_products = list_products_by_ids(session, shop.id, recent_ids)
+    if recent_products and any(k in user_text for k in PLURAL_REFERENCE_KEYWORDS):
+        return recent_products
+
+    last_product_id = conversation.state.get("last_product_id")
+    if last_product_id:
+        product = session.get(Product, last_product_id)
+        return [product] if product else []
+
+    _, top_product, _ = retrieve_context(session, shop.id, user_text)
+    return [top_product] if top_product else []
+
+
+def _category_keyboard(categories: list[str]) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(category, callback_data=f"cat|{category}")] for category in categories]
+    return InlineKeyboardMarkup(rows)
+
+
+def _faq_keyboard(faqs: list[Faq]) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(faq.question, callback_data=f"faq|{faq.id}")] for faq in faqs]
+    return InlineKeyboardMarkup(rows)
+
+
+async def _show_faq_list(bot: Bot, chat_id: int, session, shop_id: int) -> str:
+    """Shows the FAQ question picker. Returns text to log into conversation history."""
+    faqs = session.scalars(select(Faq).where(Faq.shop_id == shop_id)).all()
+    if not faqs:
+        text = "هنوز سوال متداولی ثبت نشده است."
+        await bot.send_message(chat_id=chat_id, text=text)
+        return text
+
+    text = "لطفاً یکی از سوالات متداول را انتخاب کنید:"
+    await bot.send_message(chat_id=chat_id, text=text, reply_markup=_faq_keyboard(faqs))
+    return text
+
+
+async def _show_categories(bot: Bot, chat_id: int, session, shop_id: int, conversation_id: int) -> str:
+    """Shows the category picker, or skips straight to the product page if there's only one
+    category. Returns text to log into conversation history."""
+    categories = list_categories(session, shop_id)
+    if not categories:
+        text = "هنوز محصولی ثبت نشده است."
+        await bot.send_message(chat_id=chat_id, text=text)
+        return text
+
+    if len(categories) == 1:
+        return await _send_product_page(bot, chat_id, session, shop_id, categories[0], 0, conversation_id)
+
+    text = "لطفاً یک دسته‌بندی را انتخاب کنید:"
+    await bot.send_message(chat_id=chat_id, text=text, reply_markup=_category_keyboard(categories))
+    return text
+
+
+async def _send_product_page(
+    bot: Bot, chat_id: int, session, shop_id: int, category: str, offset: int, conversation_id: int
+) -> str:
+    """Sends one photo/text card per product in the page, then a trailing nav message. Returns the
+    combined product text for logging into conversation history."""
+    products, has_more = list_products_page(session, shop_id, category, offset)
+    if not products:
+        text = "محصولی در این دسته‌بندی یافت نشد."
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 دسته‌بندی‌ها", callback_data="cats")]]),
+        )
+        return text
+
+    product_texts = []
+    for product in products:
+        caption = format_product(product)
+        product_texts.append(caption)
+        if product.image_url:
+            await bot.send_photo(chat_id=chat_id, photo=product.image_url, caption=caption)
+        else:
+            await bot.send_message(chat_id=chat_id, text=caption)
+        session.add(
+            Event(
+                shop_id=shop_id,
+                conversation_id=conversation_id,
+                type=EventType.product_view,
+                metadata_={"product_id": product.id},
+            )
+        )
+
+    nav_row = []
+    if has_more:
+        nav_row.append(
+            InlineKeyboardButton("➡️ ادامه", callback_data=f"more|{category}|{offset + PAGE_SIZE}")
+        )
+    nav_row.append(InlineKeyboardButton("🔙 دسته‌بندی‌ها", callback_data="cats"))
+    await bot.send_message(
+        chat_id=chat_id,
+        text="صفحه بعد یا بازگشت به دسته‌بندی‌ها:",
+        reply_markup=InlineKeyboardMarkup([nav_row]),
+    )
+
+    return "\n\n".join(product_texts)
+
+
+async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Shop slugs can now be Persian names (e.g. "جهان") typed straight after /start, which
+    # Telegram splits into multiple words by whitespace — join them back into one payload.
+    payload = " ".join(context.args) if context.args else None
+    session = SessionLocal()
+    try:
+        shop, product = resolve_start_payload(session, payload)
+        if shop is None and payload is None:
+            existing = _get_current_conversation(session, update.effective_user.id)
+            if existing is not None:
+                # User has an ongoing conversation but re-sent /start with no slug — keep
+                # going there instead of erroring, no need to re-share the shop's deep link.
+                await update.message.reply_text(
+                    "گفتگوی قبلی شما هنوز ادامه دارد؛ می‌توانید همینجا پیام بدهید."
+                )
+                return
+
+        if shop is None:
+            await update.message.reply_text(
+                "فروشگاه یا محصول مورد نظر پیدا نشد. لطفاً از لینک صحیح فروشگاه استفاده کنید."
+            )
+            return
+
+        conversation, intro = start_conversation(session, shop, update.effective_user.id, product)
+        if product and product.image_url:
+            await update.message.reply_photo(photo=product.image_url, caption=intro)
+        else:
+            await update.message.reply_text(intro)
+
+        if product is None and shop.smart_engagement_enabled and shop.starter_messages:
+            # Consultation entry (no specific product): just the welcome message and optional
+            # starter-message suggestions. Categories are only sent if the user asks for them
+            # (see _is_list_all_intent), and only when the admin has actually defined some.
+            keyboard = ReplyKeyboardMarkup(
+                [[KeyboardButton(text)] for text in shop.starter_messages],
+                resize_keyboard=True,
+                one_time_keyboard=True,
+            )
+            await update.message.reply_text(
+                "می‌توانید یکی از پیشنهادها را انتخاب کنید یا سوال خودتان را بنویسید:",
+                reply_markup=keyboard,
+            )
+    finally:
+        session.close()
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    session = SessionLocal()
+    try:
+        conversation = _get_current_conversation(session, update.effective_user.id)
+        if conversation is None:
+            await update.message.reply_text(
+                "لطفاً ابتدا از لینک فروشگاه یا محصول وارد شوید (/start <لینک>)."
+            )
+            return
+
+        shop = session.get(Shop, conversation.shop_id)
+
+        if _is_faq_list_intent(update.message.text):
+            logged_text = await _show_faq_list(context.bot, update.effective_chat.id, session, shop.id)
+            session.add(
+                Message(conversation_id=conversation.id, role=MessageRole.assistant, content=logged_text)
+            )
+            session.commit()
+            return
+
+        if _is_list_all_intent(update.message.text):
+            logged_text = await _show_categories(
+                context.bot, update.effective_chat.id, session, shop.id, conversation.id
+            )
+            session.add(
+                Message(conversation_id=conversation.id, role=MessageRole.assistant, content=logged_text)
+            )
+            session.commit()
+            return
+
+        if _is_photo_request_intent(update.message.text):
+            products = _resolve_active_products(session, conversation, shop, update.message.text)
+            if not products:
+                logged_text = "هنوز محصول خاصی انتخاب نشده تا عکسش رو برات بفرستم."
+                await update.message.reply_text(logged_text)
+            else:
+                sent_titles = []
+                missing_titles = []
+                for product in products:
+                    if product.image_url:
+                        await context.bot.send_photo(
+                            chat_id=update.effective_chat.id,
+                            photo=product.image_url,
+                            caption=product.title,
+                        )
+                        sent_titles.append(product.title)
+                    else:
+                        missing_titles.append(product.title)
+                if missing_titles:
+                    await update.message.reply_text(
+                        f"متاسفانه برای «{'، '.join(missing_titles)}» عکسی ثبت نشده."
+                    )
+                logged_parts = []
+                if sent_titles:
+                    logged_parts.append(f"[عکس محصولات {'، '.join(sent_titles)} ارسال شد]")
+                if missing_titles:
+                    logged_parts.append(f"متاسفانه برای «{'، '.join(missing_titles)}» عکسی ثبت نشده.")
+                logged_text = "\n".join(logged_parts)
+            session.add(
+                Message(conversation_id=conversation.id, role=MessageRole.assistant, content=logged_text)
+            )
+            session.commit()
+            return
+
+        reply = handle_user_message(session, conversation, shop, update.message.text)
+        await update.message.reply_text(reply)
+    finally:
+        session.close()
+
+
+async def catalog_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_reply_markup(reply_markup=None)
+    session = SessionLocal()
+    try:
+        conversation = _get_current_conversation(session, update.effective_user.id)
+        if conversation is None:
+            return
+        shop = session.get(Shop, conversation.shop_id)
+        chat_id = update.effective_chat.id
+
+        data = query.data
+        if data == "cats":
+            logged_text = await _show_categories(context.bot, chat_id, session, shop.id, conversation.id)
+        elif data.startswith("cat|"):
+            category = data.split("|", 1)[1]
+            logged_text = await _send_product_page(
+                context.bot, chat_id, session, shop.id, category, 0, conversation.id
+            )
+        elif data.startswith("more|"):
+            _, category, offset_str = data.split("|", 2)
+            logged_text = await _send_product_page(
+                context.bot, chat_id, session, shop.id, category, int(offset_str), conversation.id
+            )
+        elif data.startswith("faq|"):
+            faq_id = int(data.split("|", 1)[1])
+            faq = session.get(Faq, faq_id)
+            if faq is None or faq.shop_id != shop.id:
+                return
+            await context.bot.send_message(chat_id=chat_id, text=faq.answer)
+            session.add(
+                Event(
+                    shop_id=shop.id,
+                    conversation_id=conversation.id,
+                    type=EventType.faq_asked,
+                    metadata_={"faq_id": faq.id},
+                )
+            )
+            logged_text = faq.answer
+        else:
+            return
+
+        session.add(
+            Message(conversation_id=conversation.id, role=MessageRole.assistant, content=logged_text)
+        )
+        session.commit()
+    finally:
+        session.close()
