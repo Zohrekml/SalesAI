@@ -9,7 +9,6 @@ from telegram import (
 )
 from telegram.ext import ContextTypes
 
-from app.ai.embeddings import retrieve_context
 from app.core.catalog import (
     PAGE_SIZE,
     find_named_products,
@@ -18,6 +17,7 @@ from app.core.catalog import (
     list_products_by_ids,
     list_products_page,
 )
+from app.core.catalog import CatalogService
 from app.core.conversation import handle_user_message, start_conversation
 from app.db.base import SessionLocal
 from app.db.models import (
@@ -144,8 +144,8 @@ def _resolve_active_products(
         product = session.get(Product, last_product_id)
         return [product] if product else []
 
-    _, top_product, _ = retrieve_context(session, shop.id, user_text)
-    return [top_product] if top_product else []
+    products = CatalogService.search(session, shop.id, user_text)
+    return [products[0]] if products else []
 
 
 def _category_keyboard(categories: list[str]) -> InlineKeyboardMarkup:

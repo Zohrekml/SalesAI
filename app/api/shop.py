@@ -3,6 +3,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_shop
+from app.core.shop_cache import ShopConfigCache
 from app.db.base import get_session
 from app.db.models import Shop
 
@@ -58,4 +59,5 @@ def update_shop(
     db.add(shop)
     db.commit()
     db.refresh(shop)
+    ShopConfigCache.invalidate(shop.id)
     return shop

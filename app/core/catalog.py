@@ -1,7 +1,8 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import Product
+from app.ai.embeddings import embed_text
+from app.db.models import Event, EventType, Product
 
 PAGE_SIZE = 3
 
@@ -81,20 +82,6 @@ def find_named_product(products: list[Product], text: str) -> Product | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def find_pitched_product(products: list[Product], text: str) -> Product | None:
-    """Figures out which candidate a *generated reply* is actually recommending, when several
-    were handed to the model as context (e.g. comparing two headphones). A reply that pitches one
-    product while only naming another for comparison ("X is 100,000 cheaper than Y") can make
-    find_named_product's word-matching pick the wrong one — a descriptive word from the
-    comparison target (e.g. "روگوشی") can appear earlier in the sentence than the actual subject.
-    The price is a far more reliable signal: it's an exact number that essentially never
-    coincides between products, so check that first."""
-    price_matches = [product for product in products if f"{int(product.price):,}" in text]
-    if len(price_matches) == 1:
-        return price_matches[0]
-    return find_named_product(products, text)
-
-
 def find_product_by_keyword(session: Session, shop_id: int, text: str) -> Product | None:
     products = session.scalars(select(Product).where(Product.shop_id == shop_id)).all()
     return find_named_product(products, text)
@@ -160,3 +147,73 @@ def list_products_page(
     ).all()
     has_more = len(products) > limit
     return products[:limit], has_more
+
+
+class CatalogService:
+    """Single entry point for product lookup, used by both the deterministic bot-button flows
+    and the orchestrator's `product_search` tool. Always scoped to a single `shop_id` — never
+    call into pgvector or the named-match helpers without it, or one tenant's catalog can leak
+    into another's conversation."""
+
+    @staticmethod
+    def search(
+        session: Session,
+        shop_id: int,
+        query: str,
+        *,
+        category: str | None = None,
+        max_price: float | None = None,
+        connectivity: str | None = None,
+        top_k: int = 5,
+    ) -> list[Product]:
+        """Hybrid lookup: tries an exact/named match first (the deterministic pinning behavior
+        the bot relied on), then falls back to pgvector similarity so a description-only query
+        ("هندزفری ارزون") still returns relevant results."""
+        named = find_product_by_keyword(session, shop_id, query)
+        if named is not None:
+            results = [named]
+        else:
+            query_embedding = embed_text(query)
+            stmt = select(Product).where(Product.shop_id == shop_id, Product.embedding.isnot(None))
+            if category:
+                stmt = stmt.where(Product.category == category)
+            if max_price is not None:
+                stmt = stmt.where(Product.price <= max_price)
+            results = session.scalars(
+                stmt.order_by(Product.embedding.cosine_distance(query_embedding)).limit(top_k)
+            ).all()
+
+        if connectivity == "wireless":
+            results = filter_by_connectivity(results, "بی‌سیم")
+        elif connectivity == "wired":
+            results = filter_by_connectivity(results, "سیمی")
+        else:
+            results = filter_by_connectivity(results, query)
+
+        if category and named is not None:
+            results = [p for p in results if p.category == category]
+        if max_price is not None and named is not None:
+            results = [p for p in results if p.price <= max_price]
+
+        return results
+
+
+def track_event(
+    session: Session,
+    shop_id: int,
+    conversation_id: int | None,
+    event_type: EventType,
+    *,
+    metadata: dict | None = None,
+    redirect_url: str | None = None,
+) -> Event:
+    event = Event(
+        shop_id=shop_id,
+        conversation_id=conversation_id,
+        type=event_type,
+        metadata_=metadata or {},
+        redirect_url=redirect_url,
+    )
+    session.add(event)
+    session.flush()
+    return event

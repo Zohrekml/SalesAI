@@ -22,9 +22,11 @@ class MessageRole(str, enum.Enum):
 
 class EventType(str, enum.Enum):
     product_view = "product_view"
+    product_click = "product_click"
     faq_asked = "faq_asked"
     objection_raised = "objection_raised"
     purchase_click = "purchase_click"
+    conversation_end = "conversation_end"
 
 
 class Shop(Base):
