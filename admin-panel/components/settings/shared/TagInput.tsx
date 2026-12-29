@@ -9,12 +9,24 @@ export default function TagInput({
   value,
   onChange,
   placeholder,
+  onDraftChange,
+  inputId,
+  ariaLabel,
 }: {
   value: string[];
   onChange: (value: string[]) => void;
   placeholder?: string;
+  /** Optional hook so a parent form can commit a typed-but-not-yet-added value on save. */
+  onDraftChange?: (draft: string) => void;
+  inputId?: string;
+  ariaLabel?: string;
 }) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraftState] = useState("");
+
+  function setDraft(next: string) {
+    setDraftState(next);
+    onDraftChange?.(next);
+  }
 
   function addTag() {
     const tag = draft.trim();
@@ -36,6 +48,8 @@ export default function TagInput({
   return (
     <div className="space-y-2">
       <Input
+        id={inputId}
+        aria-label={ariaLabel}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={handleKeyDown}

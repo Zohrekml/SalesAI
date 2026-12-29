@@ -41,6 +41,7 @@ export default function ChatTab({ initialConversations }: { initialConversations
             <TableHeader>
               <TableRow>
                 <TableHead>مشتری</TableHead>
+                <TableHead>کانال</TableHead>
                 <TableHead>حالت</TableHead>
                 <TableHead>محصول</TableHead>
                 <TableHead>تعداد پیام</TableHead>
@@ -54,7 +55,14 @@ export default function ChatTab({ initialConversations }: { initialConversations
                   className="cursor-pointer"
                   onClick={() => openConversation(c.id)}
                 >
-                  <TableCell className="font-medium">{c.telegram_user_id}</TableCell>
+                  <TableCell className="font-medium">
+                    {c.channel === "web"
+                      ? "مشتری سایت"
+                      : c.telegram_user_id ?? "—"}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {c.channel === "web" ? "سایت" : "تلگرام"}
+                  </TableCell>
                   <TableCell>{c.mode === "sales" ? "فروش" : "مشاوره"}</TableCell>
                   <TableCell className="text-muted-foreground">{c.product_title ?? "—"}</TableCell>
                   <TableCell>{c.message_count.toLocaleString("fa-IR")}</TableCell>
@@ -65,7 +73,7 @@ export default function ChatTab({ initialConversations }: { initialConversations
               ))}
               {initialConversations.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={5} className="text-center text-muted-foreground">
+                  <TableCell colSpan={6} className="text-center text-muted-foreground">
                     هنوز مکالمه‌ای ثبت نشده است.
                   </TableCell>
                 </TableRow>

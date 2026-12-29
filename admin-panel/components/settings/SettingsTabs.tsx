@@ -1,17 +1,19 @@
 "use client";
 
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { Settings, HelpCircle, ClipboardList, MessageSquare } from "lucide-react";
+import { Settings, HelpCircle, ClipboardList, MessageSquare, Globe } from "lucide-react";
 import GeneralTab from "@/components/settings/GeneralTab";
 import FaqsTab from "@/components/settings/FaqsTab";
 import InstructionsTab from "@/components/settings/InstructionsTab";
 import ChatTab from "@/components/settings/ChatTab";
+import WebWidgetCard from "@/components/settings/WebWidgetCard";
 import type { Shop, Faq, ConversationSummary } from "@/components/settings/types";
 
 const TABS = [
   { value: "general", label: "عمومی", icon: Settings },
   { value: "faqs", label: "سوالات متداول", icon: HelpCircle },
   { value: "instructions", label: "دستورالعمل‌ها", icon: ClipboardList },
+  { value: "widget", label: "ویجت سایت", icon: Globe },
   { value: "chat", label: "چت", icon: MessageSquare },
 ];
 
@@ -53,6 +55,9 @@ export default function SettingsTabs({
         </TabsContent>
         <TabsContent value="instructions" className="mt-6">
           <InstructionsTab shop={shop} />
+        </TabsContent>
+        <TabsContent value="widget" className="mt-6">
+          <WebWidgetCard slug={shop.slug} />
         </TabsContent>
         <TabsContent value="chat" className="mt-6">
           <ChatTab initialConversations={conversations} />

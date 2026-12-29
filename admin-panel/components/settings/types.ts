@@ -33,7 +33,8 @@ export type Product = {
 
 export type ConversationSummary = {
   id: number;
-  telegram_user_id: number;
+  telegram_user_id: number | null;
+  channel: string;
   mode: string;
   product_title: string | null;
   message_count: number;

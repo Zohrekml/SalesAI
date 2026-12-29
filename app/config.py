@@ -1,4 +1,15 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PLACEHOLDER_SECRETS = {
+    "dev-secret-change-me",
+    "change-this-to-a-long-random-string",
+    "change-me",
+    "changeme",
+    "your-secret-key",
+    "secret",
+}
+_PLACEHOLDER_SECRET_MARKERS = ("change-this", "change-me", "changeme", "your-secret", "example")
 
 
 class Settings(BaseSettings):
@@ -12,7 +23,29 @@ class Settings(BaseSettings):
     public_base_url: str = "http://localhost:8000"
     chat_model: str = "gpt-4o-mini"
     embedding_model: str = "text-embedding-3-small"
-    jwt_secret_key: str = "dev-secret-change-me"
+    jwt_secret_key: str
+
+    # Per-message guardrails. Quota/billing itself lives in the admission layer
+    # (app/core/quota.py); these stop a single chat from becoming an unbounded prompt.
+    max_message_chars: int = 1500
+    message_cooldown_seconds: float = 2.0
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def jwt_secret_must_be_strong(cls, value: str) -> str:
+        value = value.strip()
+        lowered = value.lower()
+        if (
+            len(value) < 32
+            or len(set(value)) < 8
+            or lowered in _PLACEHOLDER_SECRETS
+            or any(marker in lowered for marker in _PLACEHOLDER_SECRET_MARKERS)
+        ):
+            raise ValueError(
+                "JWT_SECRET_KEY must be a random secret of at least 32 characters "
+                "(not the example/placeholder value)"
+            )
+        return value
 
     arvan_access_key: str = ""
     arvan_secret_key: str = ""

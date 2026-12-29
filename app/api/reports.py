@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_shop
 from app.db.base import get_session
-from app.db.models import Conversation, Event, EventType, Message, Product, Shop
+from app.db.models import ChannelIdentity, Conversation, Event, EventType, Message, Product, Shop
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -22,7 +22,8 @@ class ProductStats(BaseModel):
 class ConversationSummary(BaseModel):
     id: int
     mode: str
-    telegram_user_id: int
+    channel: str
+    telegram_user_id: int | None
     created_at: str
     message_count: int
 
@@ -70,7 +71,7 @@ def get_summary(shop: Shop = Depends(get_current_shop), db: Session = Depends(ge
     conversations = db.scalars(
         select(Conversation)
         .where(Conversation.shop_id == shop.id)
-        .order_by(Conversation.created_at.desc())
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
         .limit(20)
     ).all()
     recent = []
@@ -78,10 +79,18 @@ def get_summary(shop: Shop = Depends(get_current_shop), db: Session = Depends(ge
         count = db.scalar(
             select(func.count()).select_from(Message).where(Message.conversation_id == c.id)
         )
+        channel = (
+            db.scalar(
+                select(ChannelIdentity.channel).where(ChannelIdentity.id == c.channel_identity_id)
+            )
+            if c.channel_identity_id is not None
+            else None
+        )
         recent.append(
             ConversationSummary(
                 id=c.id,
                 mode=c.mode.value,
+                channel=channel.value if channel is not None else "telegram",
                 telegram_user_id=c.telegram_user_id,
                 created_at=c.created_at.isoformat(),
                 message_count=count or 0,

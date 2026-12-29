@@ -15,6 +15,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
+import { cn } from "@/lib/utils";
 import { Eye, HelpCircle, MousePointerClick } from "lucide-react";
 
 type Summary = {
@@ -23,18 +24,64 @@ type Summary = {
   recent_conversations: {
     id: number;
     mode: string;
-    telegram_user_id: number;
+    channel: string;
+    telegram_user_id: number | null;
     created_at: string;
     message_count: number;
   }[];
 };
 
+type Usage = {
+  plan: string;
+  plan_label: string;
+  period_start: string;
+  period_end: string;
+  month: {
+    turns: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+  };
+  today_turns: number;
+  remaining_turns: number;
+  limits: { monthly_turns: number; daily_turns: number; turns_per_minute: number };
+  by_channel: Record<string, number>;
+  daily: { date: string; turns: number }[];
+};
+
+function QuotaBar({ label, value, limit }: { label: string; value: number; limit: number }) {
+  const percent = limit > 0 ? Math.min(100, Math.round((value / limit) * 100)) : 0;
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between text-sm">
+        <span className="text-muted-foreground">{label}</span>
+        <span className="font-medium">
+          {value.toLocaleString("fa-IR")} / {limit.toLocaleString("fa-IR")}
+        </span>
+      </div>
+      <div className="h-2 overflow-hidden rounded-full bg-muted">
+        <div
+          className={cn(
+            "h-full rounded-full",
+            percent >= 90 ? "bg-destructive" : percent >= 70 ? "bg-amber-500" : "bg-primary"
+          )}
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
 export default async function DashboardPage() {
   const token = await getSessionToken();
-  const res = await apiFetch("/api/reports/summary", token);
+  const [res, usageRes] = await Promise.all([
+    apiFetch("/api/reports/summary", token),
+    apiFetch("/api/usage", token),
+  ]);
   const summary: Summary = res.ok
     ? await res.json()
     : { event_counts: {}, products: [], recent_conversations: [] };
+  const usage: Usage | null = usageRes.ok ? await usageRes.json() : null;
   const eventCounts = summary.event_counts ?? {};
 
   const cards = [
@@ -70,6 +117,45 @@ export default async function DashboardPage() {
         ))}
       </div>
 
+      {usage && (
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-2">
+            <div className="space-y-1">
+              <CardTitle>مصرف و سهمیه</CardTitle>
+              <p className="text-sm text-muted-foreground">
+                دوره{" "}
+                {new Date(usage.period_start).toLocaleDateString("fa-IR", { timeZone: "UTC" })}{" "}
+                تا{" "}
+                {new Date(usage.period_end).toLocaleDateString("fa-IR", { timeZone: "UTC" })}
+              </p>
+            </div>
+            <Badge variant="secondary">پلن {usage.plan_label}</Badge>
+          </CardHeader>
+          <CardContent className="grid gap-6 md:grid-cols-3">
+            <QuotaBar
+              label="گفتگوهای این ماه"
+              value={usage.month.turns}
+              limit={usage.limits.monthly_turns}
+            />
+            <QuotaBar
+              label="گفتگوهای امروز"
+              value={usage.today_turns}
+              limit={usage.limits.daily_turns}
+            />
+            <div className="space-y-1">
+              <p className="text-sm text-muted-foreground">توکن مصرفی این ماه</p>
+              <p className="text-2xl font-bold">
+                {usage.month.total_tokens.toLocaleString("fa-IR")}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                ورودی {usage.month.prompt_tokens.toLocaleString("fa-IR")} · خروجی{" "}
+                {usage.month.completion_tokens.toLocaleString("fa-IR")}
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       <Card>
         <CardHeader>
           <CardTitle>عملکرد محصولات</CardTitle>
@@ -104,7 +190,8 @@ export default async function DashboardPage() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>شناسه کاربر تلگرام</TableHead>
+                <TableHead>مشتری</TableHead>
+                <TableHead>کانال</TableHead>
                 <TableHead>حالت</TableHead>
                 <TableHead>تعداد پیام</TableHead>
                 <TableHead>تاریخ</TableHead>
@@ -113,7 +200,12 @@ export default async function DashboardPage() {
             <TableBody>
               {summary.recent_conversations.map((c) => (
                 <TableRow key={c.id}>
-                  <TableCell>{c.telegram_user_id}</TableCell>
+                  <TableCell>
+                    {c.channel === "web" ? "مشتری سایت" : c.telegram_user_id ?? "—"}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {c.channel === "web" ? "سایت" : "تلگرام"}
+                  </TableCell>
                   <TableCell>
                     <Badge variant={c.mode === "sales" ? "default" : "secondary"}>
                       {c.mode === "sales" ? "فروش" : "مشاوره"}

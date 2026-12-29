@@ -5,14 +5,15 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_shop
 from app.db.base import get_session
-from app.db.models import Conversation, Message, Product, Shop
+from app.db.models import ChannelIdentity, Conversation, Message, Product, Shop
 
 router = APIRouter(prefix="/api/conversations", tags=["conversations"])
 
 
 class ConversationOut(BaseModel):
     id: int
-    telegram_user_id: int
+    telegram_user_id: int | None
+    channel: str
     mode: str
     product_title: str | None
     message_count: int
@@ -32,7 +33,7 @@ def list_conversations(shop: Shop = Depends(get_current_shop), db: Session = Dep
     conversations = db.scalars(
         select(Conversation)
         .where(Conversation.shop_id == shop.id)
-        .order_by(Conversation.created_at.desc())
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
         .limit(100)
     ).all()
 
@@ -44,10 +45,18 @@ def list_conversations(shop: Shop = Depends(get_current_shop), db: Session = Dep
         product_title = None
         if c.product_id is not None:
             product_title = db.scalar(select(Product.title).where(Product.id == c.product_id))
+        channel = (
+            db.scalar(
+                select(ChannelIdentity.channel).where(ChannelIdentity.id == c.channel_identity_id)
+            )
+            if c.channel_identity_id is not None
+            else None
+        )
         results.append(
             ConversationOut(
                 id=c.id,
                 telegram_user_id=c.telegram_user_id,
+                channel=channel.value if channel is not None else "telegram",
                 mode=c.mode.value,
                 product_title=product_title,
                 message_count=message_count or 0,
@@ -70,7 +79,7 @@ def get_conversation_messages(
     messages = db.scalars(
         select(Message)
         .where(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at.asc())
+        .order_by(Message.created_at.asc(), Message.id.asc())
     ).all()
     return [
         MessageOut(role=m.role.value, content=m.content, created_at=m.created_at.isoformat())

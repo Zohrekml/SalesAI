@@ -1,3 +1,6 @@
+import logging
+import time
+
 from sqlalchemy import select
 from telegram import (
     Bot,
@@ -9,6 +12,7 @@ from telegram import (
 )
 from telegram.ext import ContextTypes
 
+from app.config import settings
 from app.core.catalog import (
     PAGE_SIZE,
     find_named_products,
@@ -18,9 +22,11 @@ from app.core.catalog import (
     list_products_page,
 )
 from app.core.catalog import CatalogService
-from app.core.conversation import handle_user_message, start_conversation
+from app.core.chat import ChatService
+from app.core.quota import QuotaExceeded
 from app.db.base import SessionLocal
 from app.db.models import (
+    ChannelType,
     Conversation,
     ConversationMode,
     Event,
@@ -31,6 +37,8 @@ from app.db.models import (
     Product,
     Shop,
 )
+
+logger = logging.getLogger(__name__)
 
 LIST_ALL_TARGET_KEYWORDS = ("محصول", "کالا")
 LIST_ALL_QUANTIFIER_KEYWORDS = ("همه", "تمام", "کل", "لیست", "چیا")
@@ -62,6 +70,12 @@ PLURAL_REFERENCE_KEYWORDS = (
     "همه شون",
 )
 
+# In-memory cooldown on top of the shared per-shop admission layer (app/core/quota.py): it stops
+# accidental double-sends before any DB/LLM work. Stale entries are pruned in text_handler.
+_last_message_at: dict[int, float] = {}
+_COOLDOWN_PRUNE_THRESHOLD = 5000
+_COOLDOWN_STALE_SECONDS = 300.0
+
 
 def resolve_start_payload(session, payload: str | None) -> tuple[Shop | None, Product | None]:
     if not payload:
@@ -79,14 +93,6 @@ def resolve_start_payload(session, payload: str | None) -> tuple[Shop | None, Pr
 
     shop = session.scalar(select(Shop).where(Shop.slug == payload))
     return shop, None
-
-
-def _get_current_conversation(session, telegram_user_id: int) -> Conversation | None:
-    return session.scalar(
-        select(Conversation)
-        .where(Conversation.telegram_user_id == telegram_user_id)
-        .order_by(Conversation.created_at.desc())
-    )
 
 
 def _is_list_all_intent(text: str) -> bool:
@@ -243,8 +249,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     try:
         shop, product = resolve_start_payload(session, payload)
         if shop is None and payload is None:
-            existing = _get_current_conversation(session, update.effective_user.id)
-            if existing is not None:
+            if ChatService.find_active(session, ChannelType.telegram, str(update.effective_user.id)):
                 # User has an ongoing conversation but re-sent /start with no slug — keep
                 # going there instead of erroring, no need to re-share the shop's deep link.
                 await update.message.reply_text(
@@ -258,11 +263,28 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
             return
 
-        conversation, intro = start_conversation(session, shop, update.effective_user.id, product)
+        identity = ChatService.get_or_create_identity(
+            session,
+            shop,
+            ChannelType.telegram,
+            str(update.effective_user.id),
+            display_name=update.effective_user.full_name,
+        )
+        try:
+            turn = ChatService.start(session, identity, shop, product)
+        except QuotaExceeded as exc:
+            await update.message.reply_text(exc.detail)
+            return
+        except Exception:
+            logger.exception("telegram start failed for shop %s", shop.id)
+            await update.message.reply_text(
+                "سرویس پاسخ‌گویی موقتاً در دسترس نیست. لطفاً بعداً تلاش کنید."
+            )
+            return
         if product and product.image_url:
-            await update.message.reply_photo(photo=product.image_url, caption=intro)
+            await update.message.reply_photo(photo=product.image_url, caption=turn.text)
         else:
-            await update.message.reply_text(intro)
+            await update.message.reply_text(turn.text)
 
         if product is None and shop.smart_engagement_enabled and shop.starter_messages:
             # Consultation entry (no specific product): just the welcome message and optional
@@ -284,16 +306,35 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     session = SessionLocal()
     try:
-        conversation = _get_current_conversation(session, update.effective_user.id)
-        if conversation is None:
+        active = ChatService.find_active(session, ChannelType.telegram, str(update.effective_user.id))
+        if active is None:
             await update.message.reply_text(
                 "لطفاً ابتدا از لینک فروشگاه یا محصول وارد شوید (/start <لینک>)."
             )
             return
+        _, conversation = active
+
+        text = update.message.text or ""
+        user_id = update.effective_user.id
+        if len(text) > settings.max_message_chars:
+            await update.message.reply_text(
+                f"پیام شما خیلی طولانی است (حداکثر {settings.max_message_chars} کاراکتر)."
+            )
+            return
+
+        now = time.monotonic()
+        if now - _last_message_at.get(user_id, 0.0) < settings.message_cooldown_seconds:
+            await update.message.reply_text("لطفاً کمی آرام‌تر پیام بفرستید.")
+            return
+        if len(_last_message_at) > _COOLDOWN_PRUNE_THRESHOLD:
+            cutoff = now - _COOLDOWN_STALE_SECONDS
+            for stale in [k for k, ts in _last_message_at.items() if ts < cutoff]:
+                _last_message_at.pop(stale, None)
+        _last_message_at[user_id] = now
 
         shop = session.get(Shop, conversation.shop_id)
 
-        if _is_faq_list_intent(update.message.text):
+        if _is_faq_list_intent(text):
             logged_text = await _show_faq_list(context.bot, update.effective_chat.id, session, shop.id)
             session.add(
                 Message(conversation_id=conversation.id, role=MessageRole.assistant, content=logged_text)
@@ -301,7 +342,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             session.commit()
             return
 
-        if _is_list_all_intent(update.message.text):
+        if _is_list_all_intent(text):
             logged_text = await _show_categories(
                 context.bot, update.effective_chat.id, session, shop.id, conversation.id
             )
@@ -311,8 +352,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             session.commit()
             return
 
-        if _is_photo_request_intent(update.message.text):
-            products = _resolve_active_products(session, conversation, shop, update.message.text)
+        if _is_photo_request_intent(text):
+            products = _resolve_active_products(session, conversation, shop, text)
             if not products:
                 logged_text = "هنوز محصول خاصی انتخاب نشده تا عکسش رو برات بفرستم."
                 await update.message.reply_text(logged_text)
@@ -345,8 +386,18 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             session.commit()
             return
 
-        reply = handle_user_message(session, conversation, shop, update.message.text)
-        await update.message.reply_text(reply)
+        try:
+            turn = ChatService.send(session, conversation, shop, text)
+        except QuotaExceeded as exc:
+            await update.message.reply_text(exc.detail)
+            return
+        except Exception:
+            logger.exception("telegram turn failed for shop %s", shop.id)
+            await update.message.reply_text(
+                "سرویس پاسخ‌گویی موقتاً در دسترس نیست. لطفاً بعداً تلاش کنید."
+            )
+            return
+        await update.message.reply_text(turn.text)
     finally:
         session.close()
 
@@ -357,9 +408,10 @@ async def catalog_callback_handler(update: Update, context: ContextTypes.DEFAULT
     await query.edit_message_reply_markup(reply_markup=None)
     session = SessionLocal()
     try:
-        conversation = _get_current_conversation(session, update.effective_user.id)
-        if conversation is None:
+        active = ChatService.find_active(session, ChannelType.telegram, str(update.effective_user.id))
+        if active is None:
             return
+        _, conversation = active
         shop = session.get(Shop, conversation.shop_id)
         chat_id = update.effective_chat.id
 

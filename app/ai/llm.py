@@ -1,5 +1,6 @@
 from openai import OpenAI
 
+from app.ai.usage import record_usage
 from app.config import settings
 
 client = OpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
@@ -19,4 +20,5 @@ def complete(system_prompt: str, history: list[dict], user_message: str) -> str:
         messages=messages,
         temperature=0.7,
     )
+    record_usage(settings.chat_model, response.usage)
     return (response.choices[0].message.content or "").strip()

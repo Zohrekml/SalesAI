@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>گفتگو با فروشگاه</title>
+<style>
+  :root { --brand: #2563eb; --ink: #111827; --muted: #6b7280; --line: #e5e7eb; --bg: #f8fafc; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: Tahoma, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--ink); display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; gap: 10px; padding: 12px 16px;
+    background: #fff; border-bottom: 1px solid var(--line);
+  }
+  header img { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; }
+  header .name { font-weight: 700; font-size: 15px; }
+  header .status { font-size: 11px; color: #16a34a; }
+  #messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .row { display: flex; }
+  .row.user { justify-content: flex-end; }
+  .row.bot { justify-content: flex-start; }
+  .bubble {
+    max-width: 85%; padding: 10px 12px; border-radius: 14px; line-height: 1.7;
+    font-size: 13px; white-space: pre-wrap; word-break: break-word;
+    box-shadow: 0 1px 2px rgba(0,0,0,.04);
+  }
+  .user .bubble { background: var(--brand); color: #fff; border-bottom-left-radius: 4px; }
+  .bot .bubble { background: #fff; border: 1px solid var(--line); border-bottom-right-radius: 4px; }
+  .products { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .card {
+    display: flex; gap: 10px; padding: 8px; border: 1px solid var(--line);
+    border-radius: 10px; background: #fff; text-decoration: none; color: inherit;
+  }
+  .card img { width: 56px; height: 56px; border-radius: 8px; object-fit: cover; flex: none; }
+  .card .info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .card .title { font-size: 12px; font-weight: 700; }
+  .card .meta { font-size: 11px; color: var(--muted); }
+  .card .price { font-size: 12px; color: var(--brand); font-weight: 700; }
+  .typing { display: inline-flex; gap: 4px; padding: 4px 2px; }
+  .typing span {
+    width: 6px; height: 6px; border-radius: 50%; background: #9ca3af; animation: blink 1.2s infinite;
+  }
+  .typing span:nth-child(2) { animation-delay: .2s; }
+  .typing span:nth-child(3) { animation-delay: .4s; }
+  @keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+  form { display: flex; gap: 8px; padding: 12px; background: #fff; border-top: 1px solid var(--line); }
+  input {
+    flex: 1; min-width: 0; padding: 11px 14px; border: 1px solid var(--line);
+    border-radius: 10px; font: inherit; font-size: 13px; outline: none;
+  }
+  input:focus { border-color: var(--brand); }
+  button {
+    padding: 0 18px; border: 0; border-radius: 10px; background: var(--brand);
+    color: #fff; font: inherit; font-size: 13px; cursor: pointer;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  .notice { font-size: 12px; color: #b91c1c; text-align: center; padding: 6px 16px; }
+</style>
+</head>
+<body>
+  <header>
+    <img id="logo" alt="" hidden>
+    <div>
+      <div class="name" id="shop-name">فروشگاه</div>
+      <div class="status" id="status">آنلاین</div>
+    </div>
+  </header>
+  <main id="messages" aria-live="polite"></main>
+  <div class="notice" id="notice" role="alert" hidden></div>
+  <form id="composer">
+    <input id="input" type="text" aria-label="متن پیام" placeholder="پیام خود را بنویسید..." autocomplete="off" maxlength="1500" dir="auto">
+    <button id="send" type="submit">ارسال</button>
+  </form>
+<script>
+(function () {
+  "use strict";
+
+  var parts = window.location.pathname.split("/").filter(Boolean);
+  var slug;
+  try { slug = decodeURIComponent(parts[parts.length - 1] || ""); } catch (e) { slug = ""; }
+  var api = "/api/widget/" + encodeURIComponent(slug);
+  var storageKey = "sa_vt_" + slug;
+
+  var messages = document.getElementById("messages");
+  var input = document.getElementById("input");
+  var sendButton = document.getElementById("send");
+  var shopName = document.getElementById("shop-name");
+  var statusText = document.getElementById("status");
+  var logo = document.getElementById("logo");
+  var notice = document.getElementById("notice");
+  var busy = false;
+  // Visitor identity token: returned by /session and sent back on every request in a header,
+  // so the embedded widget works even when third-party cookies are blocked (Safari, private
+  // windows, etc.). sessionStorage is a convenience; the in-memory copy is enough per page.
+  var visitorToken = null;
+  try { visitorToken = window.sessionStorage.getItem(storageKey); } catch (e) { visitorToken = null; }
+
+  function saveVisitorToken(token) {
+    if (!token) { return; }
+    visitorToken = token;
+    try { window.sessionStorage.setItem(storageKey, token); } catch (e) { /* storage blocked */ }
+  }
+
+  function visitorHeaders() {
+    var headers = { "Content-Type": "application/json" };
+    if (visitorToken) { headers["X-Visitor-Token"] = visitorToken; }
+    return headers;
+  }
+
+  function safeUrl(value) {
+    try {
+      var url = new URL(value, window.location.origin);
+      return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+    } catch (e) { return null; }
+  }
+
+  function messageToText(detail, fallback) {
+    if (typeof detail === "string" && detail.trim()) { return detail; }
+    if (Array.isArray(detail)) {
+      var parts = [];
+      detail.forEach(function (item) {
+        if (item && typeof item === "object" && typeof item.msg === "string") {
+          parts.push(item.msg.replace(/^Value error,\s*/, ""));
+        }
+      });
+      if (parts.length) { return parts.join(" "); }
+    }
+    return fallback;
+  }
+
+  function scrollDown() { messages.scrollTop = messages.scrollHeight; }
+
+  function addRow(role, text) {
+    var row = document.createElement("div");
+    row.className = "row " + role;
+    var bubble = document.createElement("div");
+    bubble.className = "bubble";
+    bubble.dir = "auto";
+    bubble.textContent = text;
+    row.appendChild(bubble);
+    messages.appendChild(row);
+    scrollDown();
+    return bubble;
+  }
+
+  function addProducts(bubble, products) {
+    var list = document.createElement("div");
+    list.className = "products";
+    products.forEach(function (product) {
+      var href = safeUrl(product.checkout_url || product.purchase_url);
+      var card = document.createElement(href ? "a" : "div");
+      card.className = "card";
+      if (href) { card.href = href; card.target = "_blank"; card.rel = "noopener noreferrer"; }
+
+      var imageSrc = product.image_url ? safeUrl(product.image_url) : null;
+      if (imageSrc) {
+        var img = document.createElement("img");
+        img.alt = product.title;
+        img.src = imageSrc;
+        img.loading = "lazy";
+        card.appendChild(img);
+      }
+      var info = document.createElement("div");
+      info.className = "info";
+      var title = document.createElement("div");
+      title.className = "title";
+      title.textContent = product.title;
+      var meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = product.category;
+      var price = document.createElement("div");
+      price.className = "price";
+      price.textContent = Number(product.price).toLocaleString("fa-IR") + " تومان";
+      info.appendChild(title);
+      info.appendChild(meta);
+      info.appendChild(price);
+      card.appendChild(info);
+      list.appendChild(card);
+    });
+    bubble.appendChild(list);
+    scrollDown();
+  }
+
+  function showTyping() {
+    var row = document.createElement("div");
+    row.className = "row bot";
+    row.id = "typing";
+    var bubble = document.createElement("div");
+    bubble.className = "bubble typing";
+    bubble.innerHTML = "<span></span><span></span><span></span>";
+    row.appendChild(bubble);
+    messages.appendChild(row);
+    scrollDown();
+    return row;
+  }
+
+  function hideTyping() {
+    var row = document.getElementById("typing");
+    if (row) { row.remove(); }
+  }
+
+  function setBusy(value) {
+    busy = value;
+    sendButton.disabled = value;
+    input.disabled = value;
+  }
+
+  function fail(message) {
+    notice.textContent = message;
+    notice.hidden = false;
+    if (statusText) { statusText.textContent = "غیرفعال"; }
+  }
+
+  async function loadSession() {
+    try {
+      var response = await fetch(api + "/session", {
+        credentials: "same-origin",
+        headers: visitorHeaders()
+      });
+      var data = await response.json();
+      if (!response.ok) {
+        fail(messageToText(data && data.detail, "گفتگو در دسترس نیست."));
+        return;
+      }
+      saveVisitorToken(data.visitor_token);
+      if (data.max_message_chars) { input.maxLength = data.max_message_chars; }
+      shopName.textContent = data.shop_name || "فروشگاه";
+      var logoSrc = data.logo_url ? safeUrl(data.logo_url) : null;
+      if (logoSrc) { logo.src = logoSrc; logo.hidden = false; }
+      addRow("bot", data.message);
+    } catch (e) {
+      fail("ارتباط با سرور برقرار نشد.");
+    }
+  }
+
+  async function send(text) {
+    addRow("user", text);
+    setBusy(true);
+    showTyping();
+    try {
+      var response = await fetch(api + "/message", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: visitorHeaders(),
+        body: JSON.stringify({ message: text })
+      });
+      var data = await response.json();
+      hideTyping();
+      if (!response.ok) {
+        addRow("bot", messageToText(data && data.detail, "خطا در ارسال پیام. لطفاً دوباره تلاش کنید."));
+        if (response.status === 409) { setTimeout(loadSession, 800); }
+        return;
+      }
+      saveVisitorToken(data.visitor_token);
+      var bubble = addRow("bot", data.message);
+      if (data.products && data.products.length) { addProducts(bubble, data.products); }
+    } catch (e) {
+      hideTyping();
+      addRow("bot", "ارتباط با سرور برقرار نشد. لطفاً دوباره تلاش کنید.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  document.getElementById("composer").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var text = input.value.trim();
+    if (!text || busy) { return; }
+    input.value = "";
+    send(text);
+  });
+
+  loadSession();
+})();
+</script>
+</body>
+</html>

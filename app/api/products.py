@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.ai.embeddings import embed_text
@@ -29,6 +30,23 @@ def slugify(title: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", title).strip("-").lower()
     suffix = uuid.uuid4().hex[:6]
     return f"{slug}-{suffix}" if slug else suffix
+
+
+def _is_http_url(value: str) -> bool:
+    return value.lower().startswith(("http://", "https://"))
+
+
+def _validate_urls(payload: "ProductIn") -> None:
+    """Products are public redirect targets via /r/p/{id} and /r/{event_id}; only plain
+    http(s) links are accepted so a product cannot become a `javascript:`/protocol-relative
+    open redirect."""
+    for field_name in ("purchase_url", "image_url"):
+        value = (getattr(payload, field_name) or "").strip()
+        if value and not _is_http_url(value):
+            raise HTTPException(
+                status_code=422,
+                detail=f"آدرس «{field_name}» باید با http:// یا https:// شروع شود",
+            )
 
 
 class ProductIn(BaseModel):
@@ -89,6 +107,14 @@ async def bulk_upload(
             skipped += 1
             continue
 
+        purchase_url = row.get("purchase_url", "").strip()
+        image_url = row.get("image_url", "").strip()
+        if (purchase_url and not _is_http_url(purchase_url)) or (
+            image_url and not _is_http_url(image_url)
+        ):
+            skipped += 1
+            continue
+
         description = row.get("description", "")
         tags = [t.strip() for t in row.get("tags", "").split(",") if t.strip()]
         embedding = embed_text(f"{title}\n{description}")
@@ -99,8 +125,8 @@ async def bulk_upload(
                 title=title,
                 description=description,
                 price=price,
-                purchase_url=row.get("purchase_url", ""),
-                image_url=row.get("image_url") or None,
+                purchase_url=purchase_url,
+                image_url=image_url or None,
                 tags=tags,
                 embedding=embedding,
             )
@@ -121,12 +147,19 @@ def create_product(
     shop: Shop = Depends(get_current_shop),
     db: Session = Depends(get_session),
 ):
+    _validate_urls(payload)
     embedding = embed_text(f"{payload.title}\n{payload.description}")
     data = payload.model_dump()
     data["slug"] = data["slug"] or slugify(payload.title)
     product = Product(shop_id=shop.id, embedding=embedding, **data)
     db.add(product)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="این اسلاگ قبلاً برای محصول دیگری استفاده شده است"
+        ) from None
     db.refresh(product)
     return product
 
@@ -142,6 +175,7 @@ def update_product(
     if product is None or product.shop_id != shop.id:
         raise HTTPException(status_code=404, detail="محصول یافت نشد")
 
+    _validate_urls(payload)
     data = payload.model_dump()
     data["slug"] = data["slug"] or product.slug
     for field, value in data.items():
@@ -149,7 +183,13 @@ def update_product(
     product.embedding = embed_text(f"{payload.title}\n{payload.description}")
 
     db.add(product)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="این اسلاگ قبلاً برای محصول دیگری استفاده شده است"
+        ) from None
     db.refresh(product)
     return product
 

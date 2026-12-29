@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.state_store import RedisStateStore
-from app.db.models import Conversation, Message, MessageRole, Shop
+from app.db.models import Conversation, ConversationMode, Message, MessageRole, Shop
 from app.orchestrator import nodes
 from app.orchestrator.state import SalesAgentState, to_persisted_dict
 
@@ -82,13 +82,20 @@ graph = _graph_builder.compile()
 
 
 def _load_persisted_state(shop: Shop, conversation: Conversation) -> dict:
-    cached = RedisStateStore.get(shop.id, conversation.telegram_user_id)
+    cached = RedisStateStore.get(shop.id, conversation.id)
     if cached is not None:
         return cached
 
     state = conversation.state or {}
+    # On a cache miss (Redis cold/restarted), a sales conversation must not silently fall back
+    # to exploration mode just because no turn has been persisted to conversation.state yet.
+    default_mode = (
+        "product"
+        if getattr(conversation, "mode", None) in (ConversationMode.sales, "sales")
+        else "explore"
+    )
     return {
-        "mode": state.get("mode", "explore"),
+        "mode": state.get("mode") or default_mode,
         "product_id": state.get("product_id") or conversation.product_id,
         "explore_filters": state.get("explore_filters", {}),
         "stage": state.get("stage", "browsing"),
@@ -130,12 +137,13 @@ def run_turn(session: Session, conversation: Conversation, shop: Shop, user_text
     result = _compiled_graph.invoke(turn_state, config=config)
 
     new_persisted = to_persisted_dict(result)
-    RedisStateStore.set(shop.id, conversation.telegram_user_id, new_persisted)
+    RedisStateStore.set(shop.id, conversation.id, new_persisted)
     conversation.state = {**(conversation.state or {}), **new_persisted}
 
     assistant_messages = [m["content"] for m in result.get("messages", []) if m.get("role") == "assistant"]
     reply = assistant_messages[-1] if assistant_messages else ""
 
+    # No commit here: the caller (ChatService.send) commits the assistant reply, state and usage
+    # record in one transaction so a turn and its quota accounting cannot diverge.
     session.add(Message(conversation_id=conversation.id, role=MessageRole.assistant, content=reply))
-    session.commit()
     return reply

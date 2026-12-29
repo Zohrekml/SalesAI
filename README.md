@@ -1,41 +1,45 @@
-# AI Sales Assistant — Telegram Bot
+# AI Sales Assistant — Telegram Bot + Website Widget
 
-A multi-tenant Telegram sales assistant. Each shop gets its own catalog, FAQs, and tone of voice, and talks to customers in one of two modes:
+A multi-tenant sales assistant. Each shop gets its own catalog, FAQs, tone of voice, and plan, and talks to customers on **Telegram** and through an embeddable **website chat widget** in one of two modes:
 
 - **Consultation** (`?start=<shop_slug>`): asks about the customer's needs/budget and recommends a matching product.
 - **Sales** (`?start=<shop_slug>__<product_slug>`): pitches one specific product, handles objections, and hands out a tracked purchase link.
 
-Shop owners self-register and manage their catalog, FAQs, and bot personality through a Next.js admin panel; the bot itself is a single Telegram application shared by every shop, routed by the `/start` payload.
+Shop owners self-register and manage their catalog, FAQs, bot personality, and website widget through a Next.js admin panel. A single Telegram bot and a shared channel-neutral `ChatService` serve every shop; the `/start` payload (Telegram) or shop slug (widget) routes each conversation.
 
 ## Architecture
 
-- **Telegram bot** (`python-telegram-bot`) — entry point for customers (`app/bot/`).
-- **FastAPI backend** (`app/main.py`, `app/api/`) — admin auth, shop/product/FAQ CRUD, Excel import, image uploads, and the `/r/{event_id}` purchase-click redirect/tracker.
-- **LangGraph orchestrator** (`app/orchestrator/`) — a graph that classifies intent each turn and fans out into parallel retrieval branches (vector search, SQL filters, shop-info lookup) before generating a reply. See `langgraph.json` / `scripts/visualize_graph.py` to render the graph.
-- **Postgres + pgvector** — durable storage for shops, products, FAQs, conversations, messages, and events; embeddings power semantic product/FAQ search.
-- **Redis** — short-lived cache for per-shop prompt config (`ShopConfigCache`) and per-conversation agent state (`RedisStateStore`), invalidated on admin edits; Postgres remains the source of truth.
-- **Admin panel** (`admin-panel/`, Next.js) — shop owner dashboard: products, FAQs, business info/personality, Excel bulk upload, conversation reports.
+- **Channel-neutral chat core** (`app/core/chat.py`) — resolves visitor identities (`EndUser` + per-shop `ChannelIdentity`), opens conversations, runs turns through the orchestrator, and enforces plan quotas (`app/core/quota.py`, `app/core/plans.py`) with token accounting (`app/ai/usage.py`).
+- **Telegram bot** (`python-telegram-bot`) — entry point for Telegram customers (`app/bot/`).
+- **Website widget** — `GET /embed/{shop_slug}` (embeddable chat page), `/widget.js` (loader snippet), and `/api/widget/{shop_slug}/session` + `/api/widget/{shop_slug}/message`. The embed page is denied from being framed until the owner adds allowed origins (`ShopChannel.allowed_origins`, CSP `frame-ancestors`). Visitor identity is a signed, shop-bound token returned by `/session` and sent back in `X-Visitor-Token` (cookie fallback), so embedded chat keeps working even where third-party cookies are blocked.
+- **FastAPI backend** (`app/main.py`, `app/api/`) — admin auth, shop/product/FAQ CRUD, Excel import, image uploads, web-channel config (`/api/shop/channels/web`), usage reporting (`/api/usage`), and purchase-click redirects (`/r/{event_id}` for Telegram links, `/r/p/{product_id}` for widget product cards; widget clicks are only recorded with a signed checkout token).
+- **LangGraph orchestrator** (`app/orchestrator/`) — classifies intent each turn and fans out into parallel retrieval branches (vector search, SQL filters, shop-info lookup) before generating a reply. See `langgraph.json` / `scripts/visualize_graph.py`.
+- **Postgres + pgvector** — durable storage: shops, products, FAQs, end users, channel identities, shop channels, conversations, messages, events, and usage records.
+- **Redis** — per-minute, per-shop rate limit and admission counters; short-lived cache for per-shop prompt config (`ShopConfigCache`) and per-conversation agent state (`RedisStateStore`, keyed `state:{shop_id}:{conversation_id}`). Redis failures fail open for quota/state so a cache outage cannot take chat down; Postgres remains the source of truth.
+- **Admin panel** (`admin-panel/`, Next.js) — dashboard with usage/quota card, products, FAQs, business info/personality, Excel bulk upload, "ویجت سایت" settings tab, and conversation reports (Telegram + website visitors).
 - **Arvan S3-compatible storage** — product/shop image uploads (`app/core/storage.py`).
 
 ## Project structure
 
 ```
 app/
-  ai/            # LLM client, prompts, embeddings, deterministic "tool" functions
-  api/           # FastAPI routers: auth, shop, products, faqs, uploads, reports, conversations
+  ai/            # LLM client, prompts, embeddings, deterministic "tool" functions, usage meter
+  api/           # FastAPI routers: auth, shop, products, faqs, uploads, reports, usage, widget, conversations
   bot/           # Telegram handlers and client
-  core/          # catalog/search, conversation flow, Redis client, caches, storage, security
+  core/          # chat service, quota/plans, origins/visitor/checkout signing, catalog/search, caches, storage, security
   db/            # SQLAlchemy models and session setup
   orchestrator/  # LangGraph state machine (intent analysis, retrieval fan-out, reply generation)
   seed/          # sample shop/product/FAQ seed data
-alembic/         # database migrations
+  static/        # widget.html and widget.js
+alembic/         # database migrations (0001–0010)
 admin-panel/     # Next.js dashboard for shop owners
 scripts/         # run_bot.py, create_shop.py, visualize_graph.py
+tests/           # unit tests + integration tests (Postgres/Redis)
 ```
 
 ## Prerequisites
 - Docker Desktop
-- Python 3.11+
+- Python 3.11+ (CI uses 3.12)
 - Node.js 20+ (for the admin panel)
 - An OpenAI API key
 - A bot token from @BotFather
@@ -44,49 +48,76 @@ scripts/         # run_bot.py, create_shop.py, visualize_graph.py
 
 ### 1. Backend + bot
 
-```bash
+```powershell
 python -m venv .venv
-.venv\Scripts\activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
+.venv\Scripts\activate
 pip install -r requirements.txt
 
-copy .env.example .env          # fill in OPENAI_API_KEY and TELEGRAM_BOT_TOKEN at least
+copy .env.example .env          # fill in the values (see Environment variables)
+# Generate a unique JWT secret (required; the app refuses to start with an empty/placeholder value):
+python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 docker-compose up -d            # starts Postgres (with pgvector) and Redis
-alembic upgrade head            # create tables
+alembic upgrade head            # applies migrations 0001–0010
 
 python -m app.seed.seed_data    # optional: sample shop + products, prints test links
-
 python scripts\run_bot.py       # runs the bot (long polling)
 ```
 
-To enable the admin API and the tracked purchase-link redirect (`/r/{event_id}`), run in a separate terminal:
+Run the HTTP API in a separate terminal (use the port from `PUBLIC_BASE_URL`; the default is 8000):
 
-```bash
-uvicorn app.main:app --reload
+```powershell
+uvicorn app.main:app --reload --port 8000
 ```
 
 Need a shop without going through the seed script? Use:
 
-```bash
+```powershell
 python scripts\create_shop.py --slug my-shop --name "My Shop" --email owner@example.com --password "Sample@12345"
 ```
 
+> Upgrading an existing database? Migrations `0008`–`0010` deduplicate product slugs, add channel identities and backfill existing Telegram conversations, and add usage records + shop plans (`free` by default). `alembic/env.py` reads the app settings, so `JWT_SECRET_KEY` must be set before running migrations. On deploy the Redis state key changes from `state:{shop}:{telegram_user_id}` to `state:{shop}:{conversation_id}`; old keys expire via their 24h TTL and the orchestrator rehydrates from `Conversation.state`.
+
 ### 2. Admin panel
 
-```bash
+```powershell
 cd admin-panel
 npm install
 copy .env.local.example .env.local   # set BACKEND_URL to your FastAPI URL (default http://localhost:8000)
 npm run dev
 ```
 
-Open `http://localhost:3000`, register a new shop (or log in with one created above), and manage products/FAQs/settings.
+Open `http://localhost:3000`, register a new shop (or log in with one created above), and manage products/FAQs/settings — including the **ویجت سایت** tab for the website widget.
 
 ### 3. Inspect the orchestrator graph (optional)
 
-```bash
+```powershell
 python scripts\visualize_graph.py    # writes scripts/graph.png
 ```
+
+## Website widget
+
+1. In the admin panel, open **تنظیمات → ویجت سایت**, keep the widget enabled, and add the site origin(s) that may embed it (e.g. `https://shop.example.com`, no path/query). Until at least one origin is saved, `/embed/{shop_slug}` can only be opened directly (preview) and cannot be framed by other sites.
+2. Copy the snippet shown in the panel and paste it before `</body>`:
+   ```html
+   <script src="https://your-api-host/widget.js" data-shop="your-shop-slug"></script>
+   ```
+3. The launcher opens an iframe pointing at `/embed/{shop_slug}`; the widget calls `/api/widget/{shop_slug}/session` and `/message`. Requests from unknown browser origins to the widget API are rejected (CORS + origin guard).
+4. Product cards rendered for widget visitors link to `/r/p/{product_id}?c={conversation_id}&t={token}`; clicking records a `purchase_click` event and redirects to the product's `purchase_url` (only `http(s)` URLs are accepted).
+
+## Plans & usage limits
+
+Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only customer turns (`UsageRecord.kind == "turn"`) count against the message quota; welcome messages are recorded for token accounting but do not consume it. `turn` rows are written as an atomic reservation before the LLM call and finalized with the reply (deleted if the turn fails), so concurrent requests cannot exceed the plan.
+
+| Plan | Monthly turns | Daily turns | Turns per minute (per shop, Redis) |
+|---|---|---|---|
+| `free` | 500 | 50 | 8 |
+| `standard` | 5,000 | 500 | 20 |
+| `pro` | 30,000 | 2,000 | 60 |
+
+- New shops start on `free`; changing a plan is done in the database for now: `UPDATE shops SET plan = 'pro' WHERE slug = 'my-shop';`
+- `GET /api/usage` returns the shop's plan, month totals (turns + prompt/completion tokens), today's turns, remaining turns, per-channel turn counts, and a 14-day series; the admin dashboard shows it in the «مصرف و سهمیه» card.
+- Quota and rate-limit windows use UTC (the DB engine pins the session timezone to UTC).
 
 ## Environment variables
 
@@ -96,19 +127,42 @@ python scripts\visualize_graph.py    # writes scripts/graph.png
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather |
 | `DATABASE_URL` | Postgres connection string |
 | `REDIS_URL` | Redis connection string |
-| `PUBLIC_BASE_URL` | Base URL used to build tracked purchase links (`/r/{event_id}`) |
+| `PUBLIC_BASE_URL` | Public base URL of this API; used for embed links, widget checkout links, and tracked purchase links (`/r/{event_id}`). Must be `https://` in production so widget cookies are `Secure; SameSite=None` |
 | `CHAT_MODEL` / `EMBEDDING_MODEL` | OpenAI model names |
-| `JWT_SECRET_KEY` | Signs admin-panel auth tokens — set a long random value |
+| `JWT_SECRET_KEY` | **Required.** Random secret of at least 32 characters (no placeholder/example values); signs admin-panel auth tokens and (via a derived key) visitor/checkout tokens |
+| `MAX_MESSAGE_CHARS` | Max customer message length (default `1500`) |
+| `MESSAGE_COOLDOWN_SECONDS` | Minimum seconds between two messages from the same visitor (default `2.0`) |
 | `ARVAN_*` | Arvan Cloud S3-compatible storage for image uploads |
 | `LANGSMITH_API_KEY` | Optional, for LangSmith tracing of the orchestrator |
+
+## Running tests
+
+Unit tests need no services:
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+Integration tests run against real Postgres (pgvector) and Redis, refuse any database whose name is not `test` / `*_test` / `*-test`, and fail loudly (no silent skips) when `RUN_INTEGRATION=1` but the DB URL or services are missing:
+
+```powershell
+docker-compose up -d
+$env:RUN_INTEGRATION = "1"
+$env:TEST_DATABASE_URL = "postgresql+psycopg://postgres:postgres@localhost:5432/sales_assistant_test"
+.venv\Scripts\python.exe -m unittest discover -s tests -p "test_integration*.py" -v
+```
+
+(The suite always uses Redis DB 15 for isolation.) CI (`.github/workflows/ci.yml`) runs unit tests, the Postgres+Redis integration tests, and admin panel typecheck/lint/build.
 
 ## Trying it out
 1. Open the links printed by the seed script (or your own shop's link) with your bot's username on Telegram.
 2. In consultation mode, describe a need/budget over a few messages and check that the bot recommends a relevant product.
 3. In sales mode, raise a price objection (e.g. "it's too expensive") and check the bot's response.
 4. Click the purchase link the bot sends — it should redirect to the real product URL via `/r/{event_id}`.
-5. Inspect the `messages` and `events` tables in Postgres to confirm conversation history and events (`product_view`, `faq_asked`, `purchase_click`, ...) are being recorded.
+5. Add your site origin in **ویجت سایت**, open `http://localhost:3000`-style preview or embed the snippet on a test page, chat with the widget, and click a product card.
+6. Inspect the `messages`, `events`, and `usage_records` tables in Postgres (or the admin dashboard) to confirm history, events (`product_view`, `faq_asked`, `purchase_click`, ...), and usage are recorded.
 
 ## Notes
 - A single Telegram bot serves every shop; the `/start` payload determines which shop (and optionally product) the conversation is for.
 - Shop owners can self-register via the admin panel (`POST /api/auth/register`) instead of editing seed data — `app/seed/seed_data.py` and `scripts/create_shop.py` remain useful for local testing/demo data.
+- Product `purchase_url`/`image_url` values must be `http://` or `https://` URLs; duplicate product slugs per shop are rejected with `409`.
