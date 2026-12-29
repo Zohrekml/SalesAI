@@ -23,7 +23,7 @@ from app.core.catalog import (
 )
 from app.core.catalog import CatalogService
 from app.core.chat import ChatService
-from app.core.plans import plan_for
+from app.core.plans import effective_plan
 from app.core.quota import Admission, QuotaExceeded
 from app.db.base import SessionLocal
 from app.db.models import (
@@ -483,7 +483,7 @@ async def usage_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             return
         _, conversation = active
         shop = session.get(Shop, conversation.shop_id)
-        plan = plan_for(shop)
+        plan = effective_plan(session, shop)
         daily = Admission.daily_turns(session, shop.id)
         month = Admission.month_usage(session, shop.id)
         remaining = max(plan.monthly_turns - month.turns, 0)

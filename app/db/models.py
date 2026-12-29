@@ -242,3 +242,98 @@ class UsageRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
     )
+
+
+class PlatformAdmin(Base):
+    """Operator of the platform itself (not a shop owner): logs in to the platform panel to
+    manage plans, activate/cancel subscriptions and follow up on leads."""
+
+    __tablename__ = "platform_admins"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    hashed_password: Mapped[str] = mapped_column(String(255))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+
+
+class Plan(Base):
+    """A sellable plan. Prices are per month in Toman; 3/12-month purchases get the plan's
+    discount. `max_*` limits of 0 mean unlimited."""
+
+    __tablename__ = "plans"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str] = mapped_column(Text, default="")
+    monthly_price_toman: Mapped[int] = mapped_column(Integer, default=0)
+    discount_percent_3: Mapped[int] = mapped_column(Integer, default=0)
+    discount_percent_12: Mapped[int] = mapped_column(Integer, default=0)
+    monthly_turns: Mapped[int] = mapped_column(Integer, default=0)
+    daily_turns: Mapped[int] = mapped_column(Integer, default=0)
+    turns_per_minute: Mapped[int] = mapped_column(Integer, default=0)
+    max_products: Mapped[int] = mapped_column(Integer, default=0)
+    max_faqs: Mapped[int] = mapped_column(Integer, default=0)
+    max_broadcasts_per_month: Mapped[int] = mapped_column(Integer, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+
+
+class Subscription(Base):
+    """One activation of a plan for a shop (created by a platform admin after payment). Every
+    limit is copied at activation time so later plan edits never change what a shop already
+    bought. A subscription is in force while status == "active" and now is within
+    [starts_at, ends_at)."""
+
+    __tablename__ = "subscriptions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    shop_id: Mapped[int] = mapped_column(ForeignKey("shops.id"), index=True)
+    plan_key: Mapped[str] = mapped_column(String(32))
+    plan_name: Mapped[str] = mapped_column(String(128))
+    months: Mapped[int] = mapped_column(Integer, default=1)
+    starts_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    ends_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    monthly_turns: Mapped[int] = mapped_column(Integer)
+    daily_turns: Mapped[int] = mapped_column(Integer)
+    turns_per_minute: Mapped[int] = mapped_column(Integer)
+    max_products: Mapped[int] = mapped_column(Integer, default=0)
+    max_faqs: Mapped[int] = mapped_column(Integer, default=0)
+    max_broadcasts_per_month: Mapped[int] = mapped_column(Integer, default=0)
+    price_toman: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    note: Mapped[str] = mapped_column(Text, default="")
+    activated_by_admin_id: Mapped[int | None] = mapped_column(
+        ForeignKey("platform_admins.id"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+
+
+class Lead(Base):
+    """A pricing-page request: someone picked a plan and asked to be contacted. Statuses:
+    new | contacted | meeting | paid | rejected."""
+
+    __tablename__ = "leads"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    full_name: Mapped[str] = mapped_column(String(255))
+    mobile: Mapped[str] = mapped_column(String(32))
+    shop_name: Mapped[str] = mapped_column(String(255))
+    shop_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    plan_key: Mapped[str] = mapped_column(String(32))
+    months: Mapped[int] = mapped_column(Integer, default=1)
+    quoted_price_toman: Mapped[int] = mapped_column(Integer, default=0)
+    message: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(16), default="new", server_default="new")
+    admin_note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )

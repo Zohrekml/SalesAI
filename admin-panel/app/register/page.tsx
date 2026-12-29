@@ -48,7 +48,7 @@ export default function RegisterPage() {
     }
 
     toast.success("فروشگاه شما با موفقیت ساخته شد");
-    router.push("/");
+    router.push("/dashboard");
     router.refresh();
   }
 

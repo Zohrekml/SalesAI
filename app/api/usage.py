@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_shop
-from app.core.plans import plan_for
+from app.core.plans import effective_plan, get_active_subscription
 from app.core.quota import TURN_KIND, Admission
 from app.db.base import get_session
 from app.db.models import Shop, UsageRecord
@@ -46,12 +46,14 @@ class UsageOut(BaseModel):
     limits: UsageLimits
     by_channel: dict[str, int]
     daily: list[DailyUsage]
+    subscription_ends_at: str | None = None
 
 
 @router.get("/usage", response_model=UsageOut)
 def get_usage(shop: Shop = Depends(get_current_shop), db: Session = Depends(get_session)):
-    plan = plan_for(shop)
+    plan = effective_plan(db, shop)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    subscription = get_active_subscription(db, shop.id, now)
     month_start = datetime(now.year, now.month, 1)
     next_month = (month_start + timedelta(days=32)).replace(day=1)
 
@@ -114,4 +116,5 @@ def get_usage(shop: Shop = Depends(get_current_shop), db: Session = Depends(get_
         ),
         by_channel=by_channel,
         daily=daily,
+        subscription_ends_at=(subscription.ends_at.isoformat() if subscription else None),
     )

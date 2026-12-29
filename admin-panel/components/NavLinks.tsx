@@ -3,13 +3,14 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { cn } from "@/lib/utils";
-import { FlaskConical, LayoutDashboard, Package, Settings } from "lucide-react";
+import { FlaskConical, LayoutDashboard, Package, Settings, Sparkles } from "lucide-react";
 
 const LINKS = [
-  { href: "/", label: "داشبورد", icon: LayoutDashboard },
+  { href: "/dashboard", label: "داشبورد", icon: LayoutDashboard },
   { href: "/products", label: "محصولات", icon: Package },
   { href: "/playground", label: "آزمایشگاه", icon: FlaskConical },
   { href: "/settings", label: "تنظیمات بات", icon: Settings },
+  { href: "/pricing", label: "تعرفه‌ها و ارتقا", icon: Sparkles },
 ];
 
 export default function NavLinks({ onNavigate }: { onNavigate?: () => void }) {

@@ -5,7 +5,7 @@ A multi-tenant sales assistant. Each shop gets its own catalog, FAQs, tone of vo
 - **Consultation** (`?start=<shop_slug>`): asks about the customer's needs/budget and recommends a matching product.
 - **Sales** (`?start=<shop_slug>__<product_slug>`): pitches one specific product, handles objections, and hands out a tracked purchase link.
 
-Shop owners self-register and manage their catalog, FAQs, bot personality, and website widget through a Next.js admin panel. A single Telegram bot and a shared channel-neutral `ChatService` serve every shop; the `/start` payload (Telegram) or shop slug (widget) routes each conversation.
+Shop owners self-register and manage their catalog, FAQs, bot personality, and website widget through a Next.js admin panel. A public landing page and pricing page with a lead-capture form sit in front of it, and a separate platform-admin panel lets the operator manage shops, plans/prices, leads and subscriptions. A single Telegram bot and a shared channel-neutral `ChatService` serve every shop; the `/start` payload (Telegram) or shop slug (widget) routes each conversation.
 
 ## Architecture
 
@@ -19,7 +19,8 @@ Shop owners self-register and manage their catalog, FAQs, bot personality, and w
 - **LLM resilience & cost control** (`app/ai/llm.py`, `app/ai/breaker.py`, `app/ai/pricing.py`) — each completion walks a provider chain (primary → optional fallback via `LLM_FALLBACK_BASE_URL`), with per-request timeout, `LLM_MAX_TOKENS` reply ceiling, and a shared half-open circuit breaker (auth/quota/rate-limit/timeout/5xx trip it; bad-request 4xx do not). Every turn's tokens (chat + estimated embeddings) are converted to Toman and stored on `usage_records.cost_toman`; a conversation is rolled into a fresh one on the same identity/mode/product after `MAX_TURNS_PER_CONVERSATION` turns or `MAX_COST_PER_CONVERSATION_TOMAN`.
 - **Streaming answers (SSE)** — `app/ai/streaming.py` installs a context-local delta sink for the duration of a turn; the generation nodes' `complete()` calls then stream tokens through the same failover/timeout/breaker chain and push each delta to the sink, while internal calls (intent classification, conversation summarization) pass `allow_stream=False` so their raw output is never shown. `POST /api/widget/{shop_slug}/stream` and `POST /api/playground/stream` emit `event: delta` chunks followed by one `event: done` (same payload as `/message`) or `event: error`. Failover only happens before the first token (switching mid-stream would duplicate text); when a provider does not report usage on a stream, token usage is estimated so metering still works. The widget UI and the admin playground render replies progressively; the non-streaming `/message` endpoints remain available (and are used by the Telegram bot).
 - **Long-conversation memory** — the orchestrator keeps a running summary in `Conversation.state`/Redis. Once more than `SUMMARY_TRIGGER_MESSAGES` messages are not yet summarized, all but the newest `SUMMARY_KEEP_RECENT` are folded into the summary with one LLM call (`allow_stream=False`, metered like any other call); the summary is injected as a leading system message on later turns. Failed summarization keeps the previous summary and never fails the customer's turn.
-- **Admin panel** (`admin-panel/`, Next.js) — dashboard with usage/quota/cost card, products, FAQs, business info/personality, Excel bulk upload, "ویجت سایت" settings tab, an **آزمایشگاه (Playground)** page for owners to message their own assistant and inspect the extracted state/filters/products/cost of each turn (excluded from customer reports, still counted against quota), and conversation reports (Telegram + website visitors).
+- **Admin panel** (`admin-panel/`, Next.js) — public landing page (`/`) and pricing/lead page (`/pricing`); the shop-owner dashboard (`/dashboard`) with usage/quota/cost card and subscription end date, products, FAQs, business info/personality, Excel bulk upload, "ویجت سایت" settings tab, an **آزمایشگاه (Playground)** page for owners to message their own assistant and inspect the extracted state/filters/products/cost of each turn (excluded from customer reports, still counted against quota), and conversation reports (Telegram + website visitors). `/platform` is a separate platform-admin panel (own login/cookie) for shops, plans, leads and manual subscription activation/cancellation.
+- **Plans, subscriptions & leads** (`app/api/public.py`, `app/api/platform.py`, `app/core/plans.py`) — sellable plans are stored in the `plans` table (monthly price, 3/12-month discounts, turns/rate limits, product/FAQ caps) and exposed publicly via `GET /api/public/plans`. Pricing-page requests are stored as leads (`POST /api/public/leads`, per-IP rate limited, optional Telegram notification) and followed up in the platform panel. A subscription copies every plan limit at activation time (`subscriptions`), so later plan edits don't change what a shop already bought; `effective_plan()` resolves the active subscription first, then falls back to free for shops that ever had a subscription (expired/cancelled), else the legacy `shops.plan` column. Product/FAQ creation and bulk uploads enforce the effective plan's `max_products`/`max_faqs` (`0` = unlimited).
 - **Arvan S3-compatible storage** — product/shop image uploads (`app/core/storage.py`).
 
 ## Project structure
@@ -27,16 +28,16 @@ Shop owners self-register and manage their catalog, FAQs, bot personality, and w
 ```
 app/
   ai/            # LLM client, prompts, embeddings, deterministic "tool" functions, usage meter
-  api/           # FastAPI routers: auth, shop, products, faqs, uploads, reports, usage, widget, conversations
+  api/           # FastAPI routers: auth, shop, products, faqs, uploads, reports, usage, widget, conversations, public, platform
   bot/           # Telegram handlers (/start, /newchat, /history, /usage, catalog callbacks) and client
-  core/          # chat service, quota/plans, origins/visitor/checkout signing, catalog/search, caches, storage, security
+  core/          # chat service, quota/plans/subscriptions, origins/visitor/checkout signing, catalog/search, caches, storage, security
   db/            # SQLAlchemy models and session setup
   orchestrator/  # LangGraph state machine (intent analysis, retrieval fan-out, reply generation)
   seed/          # sample shop/product/FAQ seed data
   static/        # widget.html and widget.js
-alembic/         # database migrations (0001–0011)
-admin-panel/     # Next.js dashboard for shop owners
-scripts/         # run_bot.py, create_shop.py, visualize_graph.py
+alembic/         # database migrations (0001–0012)
+admin-panel/     # Next.js public site + shop-owner dashboard + platform-admin panel
+scripts/         # run_bot.py, create_shop.py, create_platform_admin.py, visualize_graph.py
 tests/           # unit tests + integration tests (Postgres/Redis) + evals/ (Persian quality eval harness)
 ```
 
@@ -61,9 +62,10 @@ copy .env.example .env          # fill in the values (see Environment variables)
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 docker-compose up -d            # starts Postgres (with pgvector) and Redis
-alembic upgrade head            # applies migrations 0001–0011
+alembic upgrade head            # applies migrations 0001–0012
 
 python -m app.seed.seed_data    # optional: sample shop + products, prints test links
+python scripts\create_platform_admin.py --username admin --password "YourStrongPass123"  # platform panel login
 python scripts\run_bot.py       # runs the bot (long polling)
 ```
 
@@ -79,7 +81,7 @@ Need a shop without going through the seed script? Use:
 python scripts\create_shop.py --slug my-shop --name "My Shop" --email owner@example.com --password "Sample@12345"
 ```
 
-> Upgrading an existing database? Migrations `0008`–`0010` deduplicate product slugs, add channel identities and backfill existing Telegram conversations, and add usage records + shop plans (`free` by default). Migration `0011` adds `usage_records.cost_toman` / `embedding_tokens` and `channel_identities.active_conversation_id` (existing rows default to zero cost; no backfill needed). `alembic/env.py` reads the app settings, so `JWT_SECRET_KEY` must be set before running migrations. On deploy the Redis state key changes from `state:{shop}:{telegram_user_id}` to `state:{shop}:{conversation_id}`; old keys expire via their 24h TTL and the orchestrator rehydrates from `Conversation.state`.
+> Upgrading an existing database? Migrations `0008`–`0010` deduplicate product slugs, add channel identities and backfill existing Telegram conversations, and add usage records + shop plans (`free` by default). Migration `0011` adds `usage_records.cost_toman` / `embedding_tokens` and `channel_identities.active_conversation_id` (existing rows default to zero cost; no backfill needed). Migration `0012` adds `platform_admins`, `plans` (seeded with free/standard/pro), `subscriptions` and `leads`; existing shops keep working on their legacy `shops.plan` until they get a subscription. `alembic/env.py` reads the app settings, so `JWT_SECRET_KEY` must be set before running migrations. On deploy the Redis state key changes from `state:{shop}:{telegram_user_id}` to `state:{shop}:{conversation_id}`; old keys expire via their 24h TTL and the orchestrator rehydrates from `Conversation.state`.
 
 ### 2. Admin panel
 
@@ -90,7 +92,7 @@ copy .env.local.example .env.local   # set BACKEND_URL to your FastAPI URL (defa
 npm run dev
 ```
 
-Open `http://localhost:3000`, register a new shop (or log in with one created above), and manage products/FAQs/settings — including the **ویجت سایت** tab for the website widget.
+Open `http://localhost:3000` for the public landing page, `http://localhost:3000/pricing` for plans and the purchase/consultation request form, and `http://localhost:3000/register` to create a shop (or log in with one created above). The owner panel lives at `/dashboard` and manages products/FAQs/settings — including the **ویجت سایت** tab for the website widget. The platform-admin panel is at `http://localhost:3000/platform/login` (create an account with `scripts\create_platform_admin.py`); it is served by the same Next.js app and proxies `/api/platform/*` with a separate httpOnly `platform_session` cookie (12h), so shop tokens and platform tokens are not interchangeable.
 
 ### 3. Inspect the orchestrator graph (optional)
 
@@ -112,14 +114,15 @@ python scripts\visualize_graph.py    # writes scripts/graph.png
 
 Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only customer turns (`UsageRecord.kind == "turn"`) count against the message quota; welcome messages are recorded for token accounting but do not consume it. `turn` rows are written as an atomic reservation before the LLM call and finalized with the reply (deleted if the turn fails), so concurrent requests cannot exceed the plan.
 
-| Plan | Monthly turns | Daily turns | Turns per minute (per shop, Redis) |
-|---|---|---|---|
-| `free` | 500 | 50 | 8 |
-| `standard` | 5,000 | 500 | 20 |
-| `pro` | 30,000 | 2,000 | 60 |
+| Plan | Monthly turns | Daily turns | Turns per minute (per shop, Redis) | Max products | Max FAQs |
+|---|---|---|---|---|---|
+| `free` | 500 | 50 | 8 | 100 | 20 |
+| `standard` | 5,000 | 500 | 20 | 1,000 | 100 |
+| `pro` | 30,000 | 2,000 | 60 | 5,000 | 300 |
 
-- New shops start on `free`; changing a plan is done in the database for now: `UPDATE shops SET plan = 'pro' WHERE slug = 'my-shop';`
-- `GET /api/usage` returns the shop's plan, month totals (turns + prompt/completion tokens + `cost_toman`), today's turns, remaining turns, per-channel turn counts, and a 14-day series; the admin dashboard shows it in the «مصرف و سهمیه» card.
+- Default prices (Toman/month): free 0, standard 990,000 (10% off 3 months, 25% off 12), pro 2,990,000 (15% off 3 months, 30% off 12). Plans and prices are editable in the platform panel — the pricing page reads them live from `GET /api/public/plans`.
+- To sell a plan, the platform admin opens **فروشگاه‌ها → فعال‌سازی اشتراک**, picks the plan/months/price (and optional note) after receiving payment; activation cancels any previous active subscription and starts a new window from today (30-day months). Limits are copied onto the subscription row at activation, so editing a plan later never changes an existing subscription. Cancelling (or expiry) returns the shop to the free plan. Creating/updating products and FAQs (single or Excel bulk) beyond the effective plan caps returns `403`.
+- `GET /api/usage` returns the shop's effective plan, `subscription_ends_at`, month totals (turns + prompt/completion tokens + `cost_toman`), today's turns, remaining turns, per-channel turn counts, and a 14-day series; the admin dashboard shows it in the «مصرف و سهمیه» card.
 - **Playground:** `/api/playground/session`, `/api/playground/message`, `/api/playground/stream` (SSE) and `/api/playground/reset` (behind shop auth) let an owner chat with their own assistant from the «آزمایشگاه» page. Playground turns skip the per-minute rate limit (still billed against the shop's daily/monthly quota and cost) and are hidden from customer conversations/reports. Each turn response includes the persisted state (`mode`, `stage`, `intent`, `explore_filters`, `last_suggested_product_ids`), suggested products, tokens and Toman cost.
 - **Telegram bot commands:** `/start <shop_slug>[__<product_slug>]`, `/newchat` (fresh conversation), `/history` (pick an earlier conversation to resume via inline buttons), `/usage` (plan, today/month usage and model cost). Resuming sets `ChannelIdentity.active_conversation_id`, which the widget/session and Telegram lookups follow.
 - Quota and rate-limit windows use UTC (the DB engine pins the session timezone to UTC).
@@ -131,6 +134,7 @@ Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only cus
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | LLM + embeddings provider |
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather |
 | `TELEGRAM_PROXY` | Optional HTTP/SOCKS proxy for the bot when `api.telegram.org` is not directly reachable (e.g. `http://127.0.0.1:7890`); SOCKS5 URLs also need `pip install "httpx[socks]"` |
+| `PLATFORM_ADMIN_TELEGRAM_CHAT_ID` | Optional Telegram chat id notified whenever a new lead is submitted from the pricing page (uses the same bot token/proxy; leave empty to disable) |
 | `DATABASE_URL` | Postgres connection string |
 | `REDIS_URL` | Redis connection string |
 | `PUBLIC_BASE_URL` | Public base URL of this API; used for embed links, widget checkout links, and tracked purchase links (`/r/{event_id}`). Must be `https://` in production so widget cookies are `Secure; SameSite=None` |

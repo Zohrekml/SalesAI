@@ -1,12 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.ai.embeddings import embed_text
 from app.api.deps import get_current_shop
 from app.core.excel import build_template_xlsx, read_rows
+from app.core.plans import effective_plan
 from app.db.base import get_session
 from app.db.models import Faq, Shop
 
@@ -47,6 +48,22 @@ def download_template():
     )
 
 
+def _faq_count(db: Session, shop_id: int) -> int:
+    return db.scalar(select(func.count()).select_from(Faq).where(Faq.shop_id == shop_id)) or 0
+
+
+def _ensure_faq_capacity(shop: Shop, db: Session, adding: int = 1) -> None:
+    plan = effective_plan(db, shop)
+    if plan.max_faqs and _faq_count(db, shop.id) + adding > plan.max_faqs:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"سقف تعداد سوالات متداول پلن «{plan.label}» ({plan.max_faqs} سوال) پر شده است؛ "
+                "برای افزودن بیشتر، پلن را ارتقا دهید."
+            ),
+        )
+
+
 @router.post("/bulk", response_model=FaqBulkResult)
 async def bulk_upload(
     file: UploadFile, shop: Shop = Depends(get_current_shop), db: Session = Depends(get_session)
@@ -54,17 +71,23 @@ async def bulk_upload(
     content = await file.read()
     rows = read_rows(content, FAQ_COLUMN_ALIASES)
 
+    plan = effective_plan(db, shop)
+    remaining = (
+        max(plan.max_faqs - _faq_count(db, shop.id), 0) if plan.max_faqs else None
+    )
     created = 0
     skipped = 0
     for row in rows:
         question = row.get("question", "").strip()
         answer = row.get("answer", "").strip()
-        if not question or not answer:
+        if not question or not answer or (remaining is not None and remaining <= 0):
             skipped += 1
             continue
         embedding = embed_text(f"{question}\n{answer}")
         db.add(Faq(shop_id=shop.id, question=question, answer=answer, embedding=embedding))
         created += 1
+        if remaining is not None:
+            remaining -= 1
     db.commit()
     return FaqBulkResult(created=created, skipped=skipped)
 
@@ -78,6 +101,7 @@ def list_faqs(shop: Shop = Depends(get_current_shop), db: Session = Depends(get_
 def create_faq(
     payload: FaqIn, shop: Shop = Depends(get_current_shop), db: Session = Depends(get_session)
 ):
+    _ensure_faq_capacity(shop, db)
     embedding = embed_text(f"{payload.question}\n{payload.answer}")
     faq = Faq(shop_id=shop.id, embedding=embedding, **payload.model_dump())
     db.add(faq)

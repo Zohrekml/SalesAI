@@ -4,13 +4,14 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.ai.embeddings import embed_text
 from app.api.deps import get_current_shop
 from app.core.excel import build_template_xlsx, read_rows
+from app.core.plans import effective_plan
 from app.db.base import get_session
 from app.db.models import Product, Shop
 
@@ -73,6 +74,23 @@ class ProductBulkResult(BaseModel):
     skipped: int
 
 
+def _product_count(db: Session, shop_id: int) -> int:
+    return (
+        db.scalar(select(func.count()).select_from(Product).where(Product.shop_id == shop_id))
+        or 0
+    )
+
+
+def _product_capacity_error(plan) -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail=(
+            f"سقف تعداد محصولات پلن «{plan.label}» ({plan.max_products} محصول) پر شده است؛ "
+            "برای افزودن محصول بیشتر، پلن را ارتقا دهید."
+        ),
+    )
+
+
 @router.get("/template")
 def download_template():
     content = build_template_xlsx(
@@ -93,12 +111,16 @@ async def bulk_upload(
     content = await file.read()
     rows = read_rows(content, PRODUCT_COLUMN_ALIASES)
 
+    plan = effective_plan(db, shop)
+    remaining = (
+        max(plan.max_products - _product_count(db, shop.id), 0) if plan.max_products else None
+    )
     created = 0
     skipped = 0
     for row in rows:
         title = row.get("title", "").strip()
         price_text = row.get("price", "").strip()
-        if not title or not price_text:
+        if not title or not price_text or (remaining is not None and remaining <= 0):
             skipped += 1
             continue
         try:
@@ -132,6 +154,8 @@ async def bulk_upload(
             )
         )
         created += 1
+        if remaining is not None:
+            remaining -= 1
     db.commit()
     return ProductBulkResult(created=created, skipped=skipped)
 
@@ -148,6 +172,9 @@ def create_product(
     db: Session = Depends(get_session),
 ):
     _validate_urls(payload)
+    plan = effective_plan(db, shop)
+    if plan.max_products and _product_count(db, shop.id) + 1 > plan.max_products:
+        raise _product_capacity_error(plan)
     embedding = embed_text(f"{payload.title}\n{payload.description}")
     data = payload.model_dump()
     data["slug"] = data["slug"] or slugify(payload.title)

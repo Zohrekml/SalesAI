@@ -19,8 +19,10 @@ from app.api import (
     auth,
     conversations,
     faqs,
+    platform,
     playground,
     products,
+    public,
     reports,
     shop,
     uploads,
@@ -57,6 +59,8 @@ app.include_router(uploads.router)
 app.include_router(conversations.router)
 app.include_router(playground.router)
 app.include_router(widget.router)
+app.include_router(platform.router)
+app.include_router(public.router)
 
 
 def _widget_shop_origins(slug: str) -> list[str] | None:

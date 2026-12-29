@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { apiFetch } from "@/lib/api";
 import { getSessionToken } from "@/lib/session";
 import {
@@ -48,6 +49,7 @@ type Usage = {
   limits: { monthly_turns: number; daily_turns: number; turns_per_minute: number };
   by_channel: Record<string, number>;
   daily: { date: string; turns: number }[];
+  subscription_ends_at?: string | null;
 };
 
 function QuotaBar({ label, value, limit }: { label: string; value: number; limit: number }) {
@@ -128,9 +130,26 @@ export default async function DashboardPage() {
                 {new Date(usage.period_start).toLocaleDateString("fa-IR", { timeZone: "UTC" })}{" "}
                 تا{" "}
                 {new Date(usage.period_end).toLocaleDateString("fa-IR", { timeZone: "UTC" })}
+                {usage.subscription_ends_at && (
+                  <>
+                    {" "}
+                    · اشتراک فعال تا{" "}
+                    {new Date(usage.subscription_ends_at).toLocaleDateString("fa-IR", {
+                      timeZone: "UTC",
+                    })}
+                  </>
+                )}
               </p>
             </div>
-            <Badge variant="secondary">پلن {usage.plan_label}</Badge>
+            <div className="flex shrink-0 items-center gap-2">
+              <Badge variant="secondary">پلن {usage.plan_label}</Badge>
+              <Link
+                href="/pricing"
+                className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+              >
+                ارتقای پلن
+              </Link>
+            </div>
           </CardHeader>
           <CardContent className="grid gap-6 md:grid-cols-3">
             <QuotaBar

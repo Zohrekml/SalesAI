@@ -6,7 +6,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.core.plans import Plan, plan_for
+from app.core.plans import Plan, effective_plan
 from app.core.redis_client import get_redis_client
 from app.db.models import ChannelIdentity, UsageRecord
 
@@ -69,7 +69,7 @@ class Admission:
         *,
         enforce_rate: bool = True,
     ) -> None:
-        plan = plan_for(shop)
+        plan = effective_plan(db, shop)
         if enforce_rate:
             cls._enforce_rate(shop, plan)
 

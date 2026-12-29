@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from _env import setup_test_env  # noqa: E402
 
 setup_test_env()
 
-from sqlalchemy import create_engine, inspect, text  # noqa: E402
+from sqlalchemy import create_engine, inspect, select, text  # noqa: E402
 from sqlalchemy.engine import make_url  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +51,8 @@ from alembic.config import Config  # noqa: E402
 from alembic.script import ScriptDirectory  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.core.plans import seed_default_plans  # noqa: E402
+from app.core.security import hash_password  # noqa: E402
 from app.db.base import SessionLocal, engine  # noqa: E402
 from app.db.models import (  # noqa: E402
     ChannelIdentity,
@@ -58,8 +61,13 @@ from app.db.models import (  # noqa: E402
     EndUser,
     Event,
     EventType,
+    Faq,
+    Lead,
+    Plan,
+    PlatformAdmin,
     Product,
     Shop,
+    Subscription,
     UsageRecord,
 )
 from app.main import app  # noqa: E402
@@ -73,10 +81,24 @@ TABLES_IN_TRUNCATE_ORDER = (
     "channel_identities",
     "end_users",
     "shop_channels",
+    "leads",
+    "subscriptions",
+    "plans",
+    "platform_admins",
     "products",
     "faqs",
     "shops",
 )
+_ADMIN_PASSWORD = "AdminPass123!"
+_admin_hash_cache: str | None = None
+
+
+def _admin_password_hash() -> str:
+    # bcrypt is intentionally slow; hash once per test process instead of once per test.
+    global _admin_hash_cache
+    if _admin_hash_cache is None:
+        _admin_hash_cache = hash_password(_ADMIN_PASSWORD)
+    return _admin_hash_cache
 
 requires_integration = unittest.skipUnless(
     RUN_INTEGRATION, "integration tests disabled; set RUN_INTEGRATION=1"
@@ -135,14 +157,18 @@ class IntegrationTestCase(unittest.TestCase):
         get_redis_client().flushdb()
 
         with SessionLocal() as session:
+            seed_default_plans(session)
             shop = Shop(
                 slug="test-shop",
                 name="فروشگاه تست",
                 welcome_message="سلام از فروشگاه تست",
             )
             session.add(shop)
+            admin = PlatformAdmin(username="admin", hashed_password=_admin_password_hash())
+            session.add(admin)
             session.commit()
             self.shop_id = shop.id
+            self.admin_id = admin.id
 
         self.client = TestClient(app)
 
@@ -150,6 +176,11 @@ class IntegrationTestCase(unittest.TestCase):
         from app.core.security import create_access_token
 
         return {"Authorization": f"Bearer {create_access_token(self.shop_id)}"}
+
+    def _platform_headers(self) -> dict[str, str]:
+        from app.core.security import create_platform_admin_token
+
+        return {"Authorization": f"Bearer {create_platform_admin_token(self.admin_id)}"}
 
     def _open_session(self) -> dict:
         response = self.client.get("/api/widget/test-shop/session")
@@ -972,6 +1003,284 @@ class StreamTest(IntegrationTestCase):
         self.assertEqual(done["usage"]["cost_toman"], 63.0)
 
 
+class PlatformPublicTest(IntegrationTestCase):
+    def test_platform_and_shop_tokens_are_not_interchangeable(self) -> None:
+        shop_headers = self._auth_headers()
+        admin_headers = self._platform_headers()
+
+        self.assertEqual(self.client.get("/api/platform/shops", headers=shop_headers).status_code, 401)
+        self.assertEqual(self.client.get("/api/me", headers=admin_headers).status_code, 401)
+        self.assertEqual(self.client.get("/api/platform/shops").status_code, 401)
+
+        bad = self.client.post(
+            "/api/platform/auth/login", json={"username": "admin", "password": "wrong-pass"}
+        )
+        self.assertEqual(bad.status_code, 401)
+
+        good = self.client.post(
+            "/api/platform/auth/login", json={"username": "admin", "password": "AdminPass123!"}
+        )
+        self.assertEqual(good.status_code, 200, good.text)
+        token = good.json()["access_token"]
+        me = self.client.get("/api/platform/me", headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(me.status_code, 200, me.text)
+        self.assertEqual(me.json()["username"], "admin")
+
+    def test_public_plans_and_lead_flow(self) -> None:
+        plans_resp = self.client.get("/api/public/plans")
+        self.assertEqual(plans_resp.status_code, 200)
+        plans = plans_resp.json()
+        self.assertEqual([p["key"] for p in plans], ["free", "standard", "pro"])
+        standard = next(p for p in plans if p["key"] == "standard")
+        self.assertEqual(standard["price_1"], 990_000)
+        self.assertEqual(standard["price_3"], round(990_000 * 3 * 0.90))
+        self.assertEqual(standard["price_12"], round(990_000 * 12 * 0.75))
+
+        bad = self.client.post(
+            "/api/public/leads",
+            json={
+                "full_name": "علی رضایی",
+                "mobile": "123",
+                "shop_name": "فروشگاه من",
+                "plan_key": "standard",
+                "months": 1,
+            },
+        )
+        self.assertEqual(bad.status_code, 422)
+
+        bad_plan = self.client.post(
+            "/api/public/leads",
+            json={
+                "full_name": "علی رضایی",
+                "mobile": "09121234567",
+                "shop_name": "فروشگاه من",
+                "plan_key": "nope",
+                "months": 1,
+            },
+        )
+        self.assertEqual(bad_plan.status_code, 404)
+
+        created = self.client.post(
+            "/api/public/leads",
+            json={
+                "full_name": "علی رضایی",
+                "mobile": "۰۹۱۲۱۲۳۴۵۶۷",
+                "shop_name": "فروشگاه من",
+                "plan_key": "standard",
+                "months": 3,
+                "message": "لطفاً تماس بگیرید",
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["quoted_price_toman"], round(990_000 * 3 * 0.90))
+
+        headers = self._platform_headers()
+        leads = self.client.get("/api/platform/leads", headers=headers).json()
+        self.assertEqual(len(leads), 1)
+        lead = leads[0]
+        self.assertEqual(lead["status"], "new")
+        self.assertEqual(lead["mobile"], "09121234567")
+        self.assertEqual(lead["quoted_price_toman"], round(990_000 * 3 * 0.90))
+
+        updated = self.client.patch(
+            f"/api/platform/leads/{lead['id']}",
+            headers=headers,
+            json={"status": "contacted", "admin_note": "تماس گرفته شد"},
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["status"], "contacted")
+        self.assertEqual(updated.json()["admin_note"], "تماس گرفته شد")
+
+        invalid_status = self.client.patch(
+            f"/api/platform/leads/{lead['id']}", headers=headers, json={"status": "unknown"}
+        )
+        self.assertEqual(invalid_status.status_code, 422)
+
+    def test_subscription_activation_and_cancellation_change_effective_plan(self) -> None:
+        shop_headers = self._auth_headers()
+        admin_headers = self._platform_headers()
+
+        before = self.client.get("/api/usage", headers=shop_headers).json()
+        self.assertEqual(before["plan"], "free")
+        self.assertEqual(before["limits"]["monthly_turns"], 500)
+        self.assertIsNone(before["subscription_ends_at"])
+
+        created = self.client.post(
+            f"/api/platform/shops/{self.shop_id}/subscriptions",
+            headers=admin_headers,
+            json={"plan_key": "pro", "months": 12, "note": "کارت به کارت"},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        sub = created.json()
+        self.assertEqual(sub["plan_key"], "pro")
+        self.assertEqual(sub["status"], "active")
+        self.assertEqual(sub["monthly_turns"], 30_000)
+        self.assertEqual(sub["price_toman"], round(2_990_000 * 12 * 0.70))
+
+        after = self.client.get("/api/usage", headers=shop_headers).json()
+        self.assertEqual(after["plan"], "pro")
+        self.assertEqual(after["plan_label"], "حرفه‌ای")
+        self.assertEqual(after["limits"]["monthly_turns"], 30_000)
+        self.assertIsNotNone(after["subscription_ends_at"])
+        with SessionLocal() as session:
+            self.assertEqual(session.get(Shop, self.shop_id).plan, "pro")
+
+        shops = self.client.get("/api/platform/shops", headers=admin_headers).json()
+        row = next(shop for shop in shops if shop["id"] == self.shop_id)
+        self.assertEqual(row["effective_plan"], "pro")
+        self.assertIsNotNone(row["subscription"])
+        self.assertEqual(row["subscription"]["id"], sub["id"])
+
+        summary = self.client.get("/api/platform/summary", headers=admin_headers).json()
+        self.assertEqual(summary["total_shops"], 1)
+        self.assertEqual(summary["active_subscriptions"], 1)
+
+        cancelled = self.client.post(
+            f"/api/platform/subscriptions/{sub['id']}/cancel", headers=admin_headers
+        )
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        self.assertEqual(cancelled.json()["status"], "cancelled")
+
+        reverted = self.client.get("/api/usage", headers=shop_headers).json()
+        self.assertEqual(reverted["plan"], "free")
+        self.assertEqual(reverted["limits"]["monthly_turns"], 500)
+        self.assertIsNone(reverted["subscription_ends_at"])
+        with SessionLocal() as session:
+            self.assertEqual(session.get(Shop, self.shop_id).plan, "free")
+
+    def test_expired_subscription_falls_back_to_free_plan(self) -> None:
+        shop_headers = self._auth_headers()
+        admin_headers = self._platform_headers()
+
+        created = self.client.post(
+            f"/api/platform/shops/{self.shop_id}/subscriptions",
+            headers=admin_headers,
+            json={"plan_key": "pro", "months": 1},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(self.client.get("/api/usage", headers=shop_headers).json()["plan"], "pro")
+
+        with SessionLocal() as session:
+            sub = session.get(Subscription, created.json()["id"])
+            now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+            sub.starts_at = now_naive - timedelta(days=40)
+            sub.ends_at = now_naive - timedelta(days=10)
+            session.add(sub)
+            session.commit()
+
+        usage = self.client.get("/api/usage", headers=shop_headers).json()
+        self.assertEqual(usage["plan"], "free")
+        self.assertEqual(usage["limits"]["monthly_turns"], 500)
+        self.assertIsNone(usage["subscription_ends_at"])
+
+        shops = self.client.get("/api/platform/shops", headers=admin_headers).json()
+        row = next(shop for shop in shops if shop["id"] == self.shop_id)
+        self.assertEqual(row["effective_plan"], "free")
+        self.assertIsNone(row["subscription"])
+        summary = self.client.get("/api/platform/summary", headers=admin_headers).json()
+        self.assertEqual(summary["active_subscriptions"], 0)
+
+    def test_subscription_copies_limits_at_activation(self) -> None:
+        admin_headers = self._platform_headers()
+        shop_headers = self._auth_headers()
+
+        created = self.client.post(
+            f"/api/platform/shops/{self.shop_id}/subscriptions",
+            headers=admin_headers,
+            json={"plan_key": "standard", "months": 1},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["monthly_turns"], 5_000)
+
+        patched = self.client.patch(
+            "/api/platform/plans/standard",
+            headers=admin_headers,
+            json={"monthly_turns": 7_000, "monthly_price_toman": 1_200_000},
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+        self.assertEqual(patched.json()["monthly_turns"], 7_000)
+        self.assertEqual(patched.json()["price_1"], 1_200_000)
+
+        # The existing subscription keeps the limits copied when it was activated.
+        usage = self.client.get("/api/usage", headers=shop_headers).json()
+        self.assertEqual(usage["limits"]["monthly_turns"], 5_000)
+
+        with SessionLocal() as session:
+            other = Shop(slug="other-shop", name="فروشگاه دوم")
+            session.add(other)
+            session.commit()
+            other_id = other.id
+        new_sub = self.client.post(
+            f"/api/platform/shops/{other_id}/subscriptions",
+            headers=admin_headers,
+            json={"plan_key": "standard", "months": 1},
+        )
+        self.assertEqual(new_sub.status_code, 201, new_sub.text)
+        self.assertEqual(new_sub.json()["monthly_turns"], 7_000)
+        self.assertEqual(new_sub.json()["price_toman"], 1_200_000)
+
+        plans = self.client.get("/api/platform/plans", headers=admin_headers).json()
+        standard = next(p for p in plans if p["key"] == "standard")
+        self.assertEqual(standard["active_subscriptions"], 2)
+
+    def test_plan_limits_enforced_for_products_and_faqs(self) -> None:
+        admin_headers = self._platform_headers()
+        shop_headers = self._auth_headers()
+
+        patched = self.client.patch(
+            "/api/platform/plans/free",
+            headers=admin_headers,
+            json={"max_products": 1, "max_faqs": 1},
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+
+        product_payload = {
+            "title": "محصول اول",
+            "price": 100000,
+            "purchase_url": "https://shop.example/p1",
+            "description": "توضیح",
+        }
+        with patch("app.api.products.embed_text", return_value=[0.0] * 1536):
+            first = self.client.post("/api/products", headers=shop_headers, json=product_payload)
+            self.assertEqual(first.status_code, 201, first.text)
+            second = self.client.post(
+                "/api/products",
+                headers=shop_headers,
+                json={**product_payload, "title": "محصول دوم"},
+            )
+        self.assertEqual(second.status_code, 403, second.text)
+        self.assertIn("سقف تعداد محصولات", second.json()["detail"])
+
+        faq_payload = {"question": "ساعت کاری؟", "answer": "۹ تا ۱۸"}
+        with patch("app.api.faqs.embed_text", return_value=[0.0] * 1536):
+            first_faq = self.client.post("/api/faqs", headers=shop_headers, json=faq_payload)
+            self.assertEqual(first_faq.status_code, 201, first_faq.text)
+            second_faq = self.client.post(
+                "/api/faqs", headers=shop_headers, json={**faq_payload, "question": "ارسال؟"}
+            )
+        self.assertEqual(second_faq.status_code, 403, second_faq.text)
+        self.assertIn("سوالات متداول", second_faq.json()["detail"])
+
+        # Upgrading the shop lifts the limits immediately.
+        self.client.post(
+            f"/api/platform/shops/{self.shop_id}/subscriptions",
+            headers=admin_headers,
+            json={"plan_key": "standard", "months": 1},
+        )
+        with patch("app.api.products.embed_text", return_value=[0.0] * 1536):
+            third = self.client.post(
+                "/api/products",
+                headers=shop_headers,
+                json={**product_payload, "title": "محصول دوم"},
+            )
+        self.assertEqual(third.status_code, 201, third.text)
+
+        with SessionLocal() as session:
+            self.assertEqual(session.query(Lead).count(), 0)
+            self.assertEqual(session.query(Subscription).count(), 1)
+            self.assertIsNotNone(session.scalar(select(Plan).where(Plan.key == "free")))
+
+
 @requires_integration
 class MigrationTest(unittest.TestCase):
     def test_database_is_at_head(self) -> None:
@@ -985,7 +1294,18 @@ class MigrationTest(unittest.TestCase):
 class SchemaTest(unittest.TestCase):
     def test_tables_exist(self) -> None:
         names = set(inspect(engine).get_table_names())
-        self.assertTrue({"usage_records", "channel_identities", "shop_channels"} <= names)
+        self.assertTrue(
+            {
+                "usage_records",
+                "channel_identities",
+                "shop_channels",
+                "plans",
+                "subscriptions",
+                "leads",
+                "platform_admins",
+            }
+            <= names
+        )
 
 
 class MigrationDataTest(IntegrationTestCase):
