@@ -2,6 +2,7 @@ import sys
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -69,6 +70,37 @@ class EmbeddingMeterTest(unittest.TestCase):
         self.assertGreater(
             estimate_embedding_tokens("x" * 300), estimate_embedding_tokens("x" * 30)
         )
+
+
+class EmbeddingDimensionsTest(unittest.TestCase):
+    def _run(self, configured_dimensions: int) -> dict:
+        from app.ai import embeddings as embeddings_module
+
+        calls: dict = {}
+
+        class FakeEmbeddings:
+            def create(self, **kwargs):
+                calls.update(kwargs)
+                return SimpleNamespace(data=[SimpleNamespace(embedding=[0.1, 0.2])])
+
+        fake_client = SimpleNamespace(embeddings=FakeEmbeddings())
+        with (
+            patch.object(embeddings_module, "client", fake_client),
+            patch.object(settings, "embedding_dimensions", configured_dimensions),
+        ):
+            vector = embeddings_module.embed_text("سلام")
+        self.assertEqual(vector, [0.1, 0.2])
+        return calls
+
+    def test_embed_text_requests_the_configured_vector_width(self) -> None:
+        calls = self._run(1536)
+        self.assertEqual(calls["dimensions"], 1536)
+        self.assertEqual(calls["input"], "سلام")
+        self.assertEqual(calls["model"], settings.embedding_model)
+
+    def test_zero_dimensions_omits_the_parameter(self) -> None:
+        calls = self._run(0)
+        self.assertNotIn("dimensions", calls)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,12 @@ from app.db.models import Faq
 
 
 def embed_text(text: str) -> list[float]:
-    response = client.embeddings.create(model=settings.embedding_model, input=text)
+    kwargs: dict = {"model": settings.embedding_model, "input": text}
+    if settings.embedding_dimensions and settings.embedding_dimensions > 0:
+        # The pgvector columns are vector(1536); models like text-embedding-v4 default to 1024
+        # and must be asked for 1536 explicitly.
+        kwargs["dimensions"] = settings.embedding_dimensions
+    response = client.embeddings.create(**kwargs)
     record_embedding(text)
     return response.data[0].embedding
 

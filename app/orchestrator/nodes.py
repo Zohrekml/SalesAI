@@ -78,6 +78,20 @@ def analyze_intent(state: SalesAgentState, config: RunnableConfig) -> dict:
     # Internal classification: never stream its raw JSON to the customer.
     raw = complete(prompt, history, user_text, allow_stream=False)
     parsed = parse_analyze_intent_response(raw, fallback_mode=current_mode, fallback_stage=state.get("stage"))
+    intent = parsed["intent"]
+
+    # Deterministic hard constraints extracted from the message. They are written here (not only
+    # in sql_filter_explore) so every explore branch sees them in this same turn — the vector
+    # branch runs in parallel with the SQL branch and would otherwise ignore a budget/category
+    # stated for the first time. An explicit budget or category also overrides the LLM's
+    # "needs_clarification": searching with a known constraint beats asking an extra question.
+    filters = dict(state.get("explore_filters") or {})
+    price_hint = extract_price_filter(user_text)
+    if price_hint is not None:
+        filters["max_price"] = price_hint
+    category_hint = extract_category_filter(user_text, list_categories(session, shop.id))
+    if category_hint:
+        filters["category"] = category_hint
 
     new_mode = parsed["mode"]
     product_id = state.get("product_id")
@@ -102,10 +116,15 @@ def analyze_intent(state: SalesAgentState, config: RunnableConfig) -> dict:
     else:
         product_id = None
 
+    if new_mode == "explore" and intent == "needs_clarification":
+        if price_hint is not None or category_hint:
+            intent = "browsing"
+
     return {
-        "intent": parsed["intent"],
+        "intent": intent,
         "mode": new_mode,
         "product_id": product_id,
+        "explore_filters": filters,
         "stage": parsed["stage"],
         "value_driver": parsed["value_driver"] or state.get("value_driver"),
         "objection": parsed["objection"],
@@ -224,6 +243,17 @@ def fuse_results_explore(state: SalesAgentState, config: RunnableConfig) -> dict
             for product in item["items"]:
                 products_by_id.setdefault(product["id"], product)
     products = list(products_by_id.values())
+
+    # Hard constraints from explore_filters are authoritative: the vector branch runs in parallel
+    # with the SQL branch and can return products outside a budget/category stated this turn, so
+    # enforce the filters again on the merged result before ranking and building product cards.
+    filters = state.get("explore_filters") or {}
+    max_price = filters.get("max_price")
+    if max_price is not None:
+        products = [p for p in products if p["price"] <= float(max_price)]
+    category = filters.get("category")
+    if category:
+        products = [p for p in products if p.get("category") == category]
 
     if state.get("value_driver") == "low_price":
         products.sort(key=lambda p: p["price"])

@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     llm_fallback_input_price_usd_per_mtok: float = 0.0
     llm_fallback_output_price_usd_per_mtok: float = 0.0
     embedding_price_usd_per_mtok: float = 0.02
+    # Vector width of the pgvector columns (fixed at 1536 by the schema). Passed to the
+    # embeddings API as `dimensions` when > 0, which providers like Alibaba's text-embedding-v4
+    # need (their default is 1024). Set to 0 to omit the parameter (e.g. a gateway that rejects it).
+    embedding_dimensions: int = 1536
     max_turns_per_conversation: int = 20
     max_cost_per_conversation_toman: float = 3000.0
 

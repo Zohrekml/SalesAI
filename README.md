@@ -133,7 +133,8 @@ Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only cus
 | `DATABASE_URL` | Postgres connection string |
 | `REDIS_URL` | Redis connection string |
 | `PUBLIC_BASE_URL` | Public base URL of this API; used for embed links, widget checkout links, and tracked purchase links (`/r/{event_id}`). Must be `https://` in production so widget cookies are `Secure; SameSite=None` |
-| `CHAT_MODEL` / `EMBEDDING_MODEL` | OpenAI model names |
+| `CHAT_MODEL` / `EMBEDDING_MODEL` | OpenAI model names (with Alibaba Model Studio pay-as-you-go: e.g. a DeepSeek chat model + `text-embedding-v4`) |
+| `EMBEDDING_DIMENSIONS` | Vector width sent as `dimensions` to the embeddings API (default `1536`, matching the pgvector columns; `0` omits the parameter). `scripts/probe_provider.py` checks whether the configured provider supports chat + 1536-dim embeddings |
 | `JWT_SECRET_KEY` | **Required.** Random secret of at least 32 characters (no placeholder/example values); signs admin-panel auth tokens and (via a derived key) visitor/checkout tokens |
 | `MAX_MESSAGE_CHARS` | Max customer message length (default `1500`) |
 | `MESSAGE_COOLDOWN_SECONDS` | Minimum seconds between two messages from the same visitor (default `2.0`) |
