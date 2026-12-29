@@ -30,6 +30,27 @@ class Settings(BaseSettings):
     max_message_chars: int = 1500
     message_cooldown_seconds: float = 2.0
 
+    # LLM resilience (app/ai/llm.py, app/ai/breaker.py): reply token ceiling, request timeout,
+    # and an optional second OpenAI-compatible provider that takes over when the primary fails.
+    llm_timeout_seconds: float = 20.0
+    llm_max_tokens: int = 500
+    llm_fallback_api_key: str = ""
+    llm_fallback_base_url: str = ""
+    llm_fallback_model: str = ""
+    breaker_failure_threshold: int = 3
+    breaker_reset_seconds: float = 30.0
+
+    # Cost controls, in Toman (prices are USD per 1M tokens). Used to meter each turn's real
+    # model spend and to roll long/expensive conversations into a fresh one.
+    usd_toman_rate: float = 300_000.0
+    llm_input_price_usd_per_mtok: float = 0.15
+    llm_output_price_usd_per_mtok: float = 0.60
+    llm_fallback_input_price_usd_per_mtok: float = 0.0
+    llm_fallback_output_price_usd_per_mtok: float = 0.0
+    embedding_price_usd_per_mtok: float = 0.02
+    max_turns_per_conversation: int = 20
+    max_cost_per_conversation_toman: float = 3000.0
+
     @field_validator("jwt_secret_key")
     @classmethod
     def jwt_secret_must_be_strong(cls, value: str) -> str:

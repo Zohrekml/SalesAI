@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.core.plans import Plan, plan_for
 from app.core.redis_client import get_redis_client
 from app.db.models import ChannelIdentity, UsageRecord
@@ -30,6 +31,7 @@ class MonthUsage:
     turns: int
     prompt_tokens: int
     completion_tokens: int
+    cost_toman: float = 0.0
 
     @property
     def total_tokens(self) -> int:
@@ -59,9 +61,17 @@ class Admission:
     """
 
     @classmethod
-    def check(cls, db: Session, shop, identity: ChannelIdentity | None = None) -> None:
+    def check(
+        cls,
+        db: Session,
+        shop,
+        identity: ChannelIdentity | None = None,
+        *,
+        enforce_rate: bool = True,
+    ) -> None:
         plan = plan_for(shop)
-        cls._enforce_rate(shop, plan)
+        if enforce_rate:
+            cls._enforce_rate(shop, plan)
 
         now = _utcnow()
         daily = cls.daily_turns(db, shop.id, now)
@@ -88,14 +98,17 @@ class Admission:
         shop,
         conversation_id: int | None,
         channel,
+        *,
+        skip_rate: bool = False,
     ) -> UsageRecord:
         """Atomically checks the plan and writes a placeholder `turn` usage row before the LLM
         call. Holding the per-shop advisory lock only for the short check+insert window stops
         concurrent requests from both claiming the last quota slot; because the inserted row is
         what later checks count, the lock does not have to stay held during the LLM call.
-        Callers finalize token counts on the returned row, or delete it if the turn fails."""
+        Callers finalize token counts/cost on the returned row, or delete it if the turn fails.
+        `skip_rate` is used by the owner's playground (it still spends the shop's quota)."""
         cls._lock_shop(db, shop.id)
-        cls.check(db, shop, None)
+        cls.check(db, shop, None, enforce_rate=not skip_rate)
         record = UsageRecord(
             shop_id=shop.id,
             conversation_id=conversation_id,
@@ -103,6 +116,7 @@ class Admission:
             kind=TURN_KIND,
             prompt_tokens=0,
             completion_tokens=0,
+            embedding_tokens=0,
         )
         db.add(record)
         db.commit()
@@ -124,6 +138,33 @@ class Admission:
                 db.rollback()
             except Exception:
                 pass
+
+    @staticmethod
+    def conversation_spent(db: Session, conversation_id: int) -> bool:
+        """True when this conversation reached its message or model-cost ceiling; the caller
+        rolls the customer into a fresh conversation on the next turn."""
+        turns = (
+            db.scalar(
+                select(func.count())
+                .select_from(UsageRecord)
+                .where(
+                    UsageRecord.conversation_id == conversation_id,
+                    UsageRecord.kind == TURN_KIND,
+                )
+            )
+            or 0
+        )
+        if turns >= settings.max_turns_per_conversation:
+            return True
+        cost = (
+            db.scalar(
+                select(func.coalesce(func.sum(UsageRecord.cost_toman), 0)).where(
+                    UsageRecord.conversation_id == conversation_id
+                )
+            )
+            or 0
+        )
+        return float(cost) >= settings.max_cost_per_conversation_toman
 
     @staticmethod
     def _lock_shop(db: Session, shop_id: int) -> None:
@@ -177,11 +218,12 @@ class Admission:
     @staticmethod
     def month_usage(db: Session, shop_id: int, now: datetime | None = None) -> MonthUsage:
         now = now or _utcnow()
-        turns, prompt_tokens, completion_tokens = db.execute(
+        turns, prompt_tokens, completion_tokens, cost_toman = db.execute(
             select(
                 func.count().filter(UsageRecord.kind == TURN_KIND),
                 func.coalesce(func.sum(UsageRecord.prompt_tokens), 0),
                 func.coalesce(func.sum(UsageRecord.completion_tokens), 0),
+                func.coalesce(func.sum(UsageRecord.cost_toman), 0),
             )
             .select_from(UsageRecord)
             .where(
@@ -193,4 +235,5 @@ class Admission:
             turns=int(turns or 0),
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
+            cost_toman=float(cost_toman or 0),
         )

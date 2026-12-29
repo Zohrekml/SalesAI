@@ -272,6 +272,6 @@ def send_message(
         message=turn.text,
         mode=turn.mode,
         stage=turn.stage,
-        products=_product_cards(db, shop.id, turn.suggested_product_ids, conversation.id),
+        products=_product_cards(db, shop.id, turn.suggested_product_ids, turn.conversation_id),
         visitor_token=visitor_token,
     )

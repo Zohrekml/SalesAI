@@ -10,6 +10,7 @@ from _env import setup_test_env  # noqa: E402
 setup_test_env()
 
 from app.ai.usage import meter, record_usage  # noqa: E402
+from app.config import settings  # noqa: E402
 from app.core.plans import plan_for  # noqa: E402
 from app.core.quota import TURN_KIND, Admission, MonthUsage, QuotaExceeded  # noqa: E402
 from app.db.models import ChannelType, UsageRecord  # noqa: E402
@@ -162,6 +163,43 @@ class AdmissionTest(unittest.TestCase):
     def test_month_usage_totals_tokens(self) -> None:
         usage = MonthUsage(turns=3, prompt_tokens=100, completion_tokens=40)
         self.assertEqual(usage.total_tokens, 140)
+        self.assertEqual(usage.cost_toman, 0.0)
+
+    def test_check_without_rate_enforcement_skips_the_redis_counter(self) -> None:
+        for _ in range(8):
+            Admission.check(object(), self.shop, self.identity)
+
+        with self.assertRaises(QuotaExceeded):
+            Admission.check(object(), self.shop, self.identity)
+        # The owner's playground still checks quota, but does not spend the shop's rate budget.
+        Admission.check(object(), self.shop, self.identity, enforce_rate=False)
+        self.assertEqual(self.redis.counts[f"rate:{self.shop.id}"], 9)
+
+
+class FakeScalarDb:
+    def __init__(self, values: list) -> None:
+        self.values = list(values)
+
+    def scalar(self, _statement):
+        return self.values.pop(0) if self.values else 0
+
+
+class ConversationSpentTest(unittest.TestCase):
+    def test_spent_when_turn_count_reaches_limit(self) -> None:
+        with (
+            patch.object(settings, "max_turns_per_conversation", 3),
+            patch.object(settings, "max_cost_per_conversation_toman", 1000.0),
+        ):
+            self.assertTrue(Admission.conversation_spent(FakeScalarDb([3]), 5))
+            self.assertFalse(Admission.conversation_spent(FakeScalarDb([2, 999.99]), 5))
+
+    def test_spent_when_cost_reaches_limit(self) -> None:
+        with (
+            patch.object(settings, "max_turns_per_conversation", 20),
+            patch.object(settings, "max_cost_per_conversation_toman", 3000.0),
+        ):
+            self.assertTrue(Admission.conversation_spent(FakeScalarDb([1, 3000.0]), 5))
+            self.assertFalse(Admission.conversation_spent(FakeScalarDb([1, 2999.99]), 5))
 
 
 class ReserveTurnTest(unittest.TestCase):
@@ -219,6 +257,21 @@ class ReserveTurnTest(unittest.TestCase):
         db = FakeDb()
         Admission.release_turn(db, None)
         self.assertEqual(db.commits, 0)
+
+    def test_reserve_turn_skip_rate_leaves_rate_budget_untouched(self) -> None:
+        key = f"rate:{self.shop.id}"
+        self.redis.counts[key] = 8  # already at the free plan's per-minute cap
+
+        with self.assertRaises(QuotaExceeded):
+            Admission.reserve_turn(FakeDb(), self.shop, conversation_id=5, channel=None)
+        self.assertEqual(self.redis.counts[key], 9)
+
+        db = FakeDb()
+        record = Admission.reserve_turn(
+            db, self.shop, conversation_id=5, channel=None, skip_rate=True
+        )
+        self.assertEqual(self.redis.counts[key], 9)
+        self.assertIn(record, db.added)
 
 
 if __name__ == "__main__":

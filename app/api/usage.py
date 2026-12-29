@@ -21,6 +21,7 @@ class UsageTotals(BaseModel):
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    cost_toman: float
 
 
 class UsageLimits(BaseModel):
@@ -102,6 +103,7 @@ def get_usage(shop: Shop = Depends(get_current_shop), db: Session = Depends(get_
             prompt_tokens=month.prompt_tokens,
             completion_tokens=month.completion_tokens,
             total_tokens=month.total_tokens,
+            cost_toman=round(month.cost_toman, 2),
         ),
         today_turns=today_turns,
         remaining_turns=max(plan.monthly_turns - month.turns, 0),

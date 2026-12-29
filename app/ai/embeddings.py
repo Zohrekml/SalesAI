@@ -2,12 +2,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai.llm import client
+from app.ai.usage import record_embedding
 from app.config import settings
 from app.db.models import Faq
 
 
 def embed_text(text: str) -> list[float]:
     response = client.embeddings.create(model=settings.embedding_model, input=text)
+    record_embedding(text)
     return response.data[0].embedding
 
 

@@ -41,6 +41,7 @@ type Usage = {
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
+    cost_toman: number;
   };
   today_turns: number;
   remaining_turns: number;
@@ -150,6 +151,9 @@ export default async function DashboardPage() {
               <p className="text-xs text-muted-foreground">
                 ورودی {usage.month.prompt_tokens.toLocaleString("fa-IR")} · خروجی{" "}
                 {usage.month.completion_tokens.toLocaleString("fa-IR")}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                هزینهٔ مدل این ماه: {usage.month.cost_toman.toLocaleString("fa-IR")} تومان
               </p>
             </div>
           </CardContent>

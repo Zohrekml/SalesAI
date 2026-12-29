@@ -16,7 +16,8 @@ Shop owners self-register and manage their catalog, FAQs, bot personality, and w
 - **LangGraph orchestrator** (`app/orchestrator/`) — classifies intent each turn and fans out into parallel retrieval branches (vector search, SQL filters, shop-info lookup) before generating a reply. See `langgraph.json` / `scripts/visualize_graph.py`.
 - **Postgres + pgvector** — durable storage: shops, products, FAQs, end users, channel identities, shop channels, conversations, messages, events, and usage records.
 - **Redis** — per-minute, per-shop rate limit and admission counters; short-lived cache for per-shop prompt config (`ShopConfigCache`) and per-conversation agent state (`RedisStateStore`, keyed `state:{shop_id}:{conversation_id}`). Redis failures fail open for quota/state so a cache outage cannot take chat down; Postgres remains the source of truth.
-- **Admin panel** (`admin-panel/`, Next.js) — dashboard with usage/quota card, products, FAQs, business info/personality, Excel bulk upload, "ویجت سایت" settings tab, and conversation reports (Telegram + website visitors).
+- **LLM resilience & cost control** (`app/ai/llm.py`, `app/ai/breaker.py`, `app/ai/pricing.py`) — each completion walks a provider chain (primary → optional fallback via `LLM_FALLBACK_BASE_URL`), with per-request timeout, `LLM_MAX_TOKENS` reply ceiling, and a shared half-open circuit breaker (auth/quota/rate-limit/timeout/5xx trip it; bad-request 4xx do not). Every turn's tokens (chat + estimated embeddings) are converted to Toman and stored on `usage_records.cost_toman`; a conversation is rolled into a fresh one on the same identity/mode/product after `MAX_TURNS_PER_CONVERSATION` turns or `MAX_COST_PER_CONVERSATION_TOMAN`.
+- **Admin panel** (`admin-panel/`, Next.js) — dashboard with usage/quota/cost card, products, FAQs, business info/personality, Excel bulk upload, "ویجت سایت" settings tab, an **آزمایشگاه (Playground)** page for owners to message their own assistant and inspect the extracted state/filters/products/cost of each turn (excluded from customer reports, still counted against quota), and conversation reports (Telegram + website visitors).
 - **Arvan S3-compatible storage** — product/shop image uploads (`app/core/storage.py`).
 
 ## Project structure
@@ -25,13 +26,13 @@ Shop owners self-register and manage their catalog, FAQs, bot personality, and w
 app/
   ai/            # LLM client, prompts, embeddings, deterministic "tool" functions, usage meter
   api/           # FastAPI routers: auth, shop, products, faqs, uploads, reports, usage, widget, conversations
-  bot/           # Telegram handlers and client
+  bot/           # Telegram handlers (/start, /newchat, /history, /usage, catalog callbacks) and client
   core/          # chat service, quota/plans, origins/visitor/checkout signing, catalog/search, caches, storage, security
   db/            # SQLAlchemy models and session setup
   orchestrator/  # LangGraph state machine (intent analysis, retrieval fan-out, reply generation)
   seed/          # sample shop/product/FAQ seed data
   static/        # widget.html and widget.js
-alembic/         # database migrations (0001–0010)
+alembic/         # database migrations (0001–0011)
 admin-panel/     # Next.js dashboard for shop owners
 scripts/         # run_bot.py, create_shop.py, visualize_graph.py
 tests/           # unit tests + integration tests (Postgres/Redis)
@@ -58,7 +59,7 @@ copy .env.example .env          # fill in the values (see Environment variables)
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 docker-compose up -d            # starts Postgres (with pgvector) and Redis
-alembic upgrade head            # applies migrations 0001–0010
+alembic upgrade head            # applies migrations 0001–0011
 
 python -m app.seed.seed_data    # optional: sample shop + products, prints test links
 python scripts\run_bot.py       # runs the bot (long polling)
@@ -76,7 +77,7 @@ Need a shop without going through the seed script? Use:
 python scripts\create_shop.py --slug my-shop --name "My Shop" --email owner@example.com --password "Sample@12345"
 ```
 
-> Upgrading an existing database? Migrations `0008`–`0010` deduplicate product slugs, add channel identities and backfill existing Telegram conversations, and add usage records + shop plans (`free` by default). `alembic/env.py` reads the app settings, so `JWT_SECRET_KEY` must be set before running migrations. On deploy the Redis state key changes from `state:{shop}:{telegram_user_id}` to `state:{shop}:{conversation_id}`; old keys expire via their 24h TTL and the orchestrator rehydrates from `Conversation.state`.
+> Upgrading an existing database? Migrations `0008`–`0010` deduplicate product slugs, add channel identities and backfill existing Telegram conversations, and add usage records + shop plans (`free` by default). Migration `0011` adds `usage_records.cost_toman` / `embedding_tokens` and `channel_identities.active_conversation_id` (existing rows default to zero cost; no backfill needed). `alembic/env.py` reads the app settings, so `JWT_SECRET_KEY` must be set before running migrations. On deploy the Redis state key changes from `state:{shop}:{telegram_user_id}` to `state:{shop}:{conversation_id}`; old keys expire via their 24h TTL and the orchestrator rehydrates from `Conversation.state`.
 
 ### 2. Admin panel
 
@@ -116,7 +117,9 @@ Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only cus
 | `pro` | 30,000 | 2,000 | 60 |
 
 - New shops start on `free`; changing a plan is done in the database for now: `UPDATE shops SET plan = 'pro' WHERE slug = 'my-shop';`
-- `GET /api/usage` returns the shop's plan, month totals (turns + prompt/completion tokens), today's turns, remaining turns, per-channel turn counts, and a 14-day series; the admin dashboard shows it in the «مصرف و سهمیه» card.
+- `GET /api/usage` returns the shop's plan, month totals (turns + prompt/completion tokens + `cost_toman`), today's turns, remaining turns, per-channel turn counts, and a 14-day series; the admin dashboard shows it in the «مصرف و سهمیه» card.
+- **Playground:** `/api/playground/session`, `/api/playground/message` and `/api/playground/reset` (behind shop auth) let an owner chat with their own assistant from the «آزمایشگاه» page. Playground turns skip the per-minute rate limit (still billed against the shop's daily/monthly quota and cost) and are hidden from customer conversations/reports. Each turn response includes the persisted state (`mode`, `stage`, `intent`, `explore_filters`, `last_suggested_product_ids`), suggested products, tokens and Toman cost.
+- **Telegram bot commands:** `/start <shop_slug>[__<product_slug>]`, `/newchat` (fresh conversation), `/history` (pick an earlier conversation to resume via inline buttons), `/usage` (plan, today/month usage and model cost). Resuming sets `ChannelIdentity.active_conversation_id`, which the widget/session and Telegram lookups follow.
 - Quota and rate-limit windows use UTC (the DB engine pins the session timezone to UTC).
 
 ## Environment variables
@@ -132,6 +135,11 @@ Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only cus
 | `JWT_SECRET_KEY` | **Required.** Random secret of at least 32 characters (no placeholder/example values); signs admin-panel auth tokens and (via a derived key) visitor/checkout tokens |
 | `MAX_MESSAGE_CHARS` | Max customer message length (default `1500`) |
 | `MESSAGE_COOLDOWN_SECONDS` | Minimum seconds between two messages from the same visitor (default `2.0`) |
+| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_TOKENS` | Per-request LLM timeout (default `20`s) and reply token ceiling (default `500`); bounds the maximum cost of a single turn |
+| `LLM_FALLBACK_BASE_URL` / `LLM_FALLBACK_API_KEY` / `LLM_FALLBACK_MODEL` | Optional second OpenAI-compatible provider that takes over when the primary fails or its circuit breaker is open |
+| `BREAKER_FAILURE_THRESHOLD` / `BREAKER_RESET_SECONDS` | Circuit breaker: consecutive provider faults before opening (default `3`) and the open window before a half-open trial (default `30`s) |
+| `USD_TOMAN_RATE` / `LLM_INPUT_PRICE_USD_PER_MTOK` / `LLM_OUTPUT_PRICE_USD_PER_MTOK` / `LLM_FALLBACK_*_PRICE_USD_PER_MTOK` / `EMBEDDING_PRICE_USD_PER_MTOK` | Price table used to convert each turn's tokens (chat + estimated embeddings) to Toman; set the fallback prices when a fallback provider is enabled |
+| `MAX_TURNS_PER_CONVERSATION` / `MAX_COST_PER_CONVERSATION_TOMAN` | Roll the customer into a fresh conversation (same identity/mode/product) once the current one reaches this many turns (default `20`) or this much recorded model cost (default `3000` Toman) |
 | `ARVAN_*` | Arvan Cloud S3-compatible storage for image uploads |
 | `LANGSMITH_API_KEY` | Optional, for LangSmith tracing of the orchestrator |
 

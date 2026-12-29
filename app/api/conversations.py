@@ -4,6 +4,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_shop
+from app.core.chat import PLAYGROUND_VISITOR_ID
 from app.db.base import get_session
 from app.db.models import ChannelIdentity, Conversation, Message, Product, Shop
 
@@ -45,13 +46,18 @@ def list_conversations(shop: Shop = Depends(get_current_shop), db: Session = Dep
         product_title = None
         if c.product_id is not None:
             product_title = db.scalar(select(Product.title).where(Product.id == c.product_id))
-        channel = (
-            db.scalar(
-                select(ChannelIdentity.channel).where(ChannelIdentity.id == c.channel_identity_id)
-            )
+        identity_row = (
+            db.execute(
+                select(ChannelIdentity.channel, ChannelIdentity.external_id).where(
+                    ChannelIdentity.id == c.channel_identity_id
+                )
+            ).first()
             if c.channel_identity_id is not None
             else None
         )
+        if identity_row is not None and identity_row[1] == PLAYGROUND_VISITOR_ID:
+            continue
+        channel = identity_row[0] if identity_row is not None else None
         results.append(
             ConversationOut(
                 id=c.id,
@@ -75,6 +81,10 @@ def get_conversation_messages(
     conversation = db.get(Conversation, conversation_id)
     if conversation is None or conversation.shop_id != shop.id:
         raise HTTPException(status_code=404, detail="مکالمه یافت نشد")
+    if conversation.channel_identity_id is not None:
+        identity = db.get(ChannelIdentity, conversation.channel_identity_id)
+        if identity is not None and identity.external_id == PLAYGROUND_VISITOR_ID:
+            raise HTTPException(status_code=404, detail="مکالمه یافت نشد")
 
     messages = db.scalars(
         select(Message)

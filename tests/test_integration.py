@@ -14,7 +14,9 @@ Local run on Windows (after `docker compose up -d` and creating a `sales_assista
 import os
 import sys
 import unittest
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -177,6 +179,7 @@ class WidgetFlowTest(IntegrationTestCase):
         usage = self.client.get("/api/usage", headers=self._auth_headers()).json()
         self.assertEqual(usage["month"]["turns"], 0)
         self.assertEqual(usage["remaining_turns"], 500)
+        self.assertEqual(usage["month"]["cost_toman"], 0.0)
 
     def test_visitor_token_header_keeps_identity_without_cookies(self) -> None:
         first = self._open_session()
@@ -241,6 +244,7 @@ class WidgetFlowTest(IntegrationTestCase):
                         kind="turn",
                         prompt_tokens=100,
                         completion_tokens=20,
+                        cost_toman=Decimal("10.50"),
                     ),
                     UsageRecord(
                         shop_id=self.shop_id,
@@ -248,6 +252,7 @@ class WidgetFlowTest(IntegrationTestCase):
                         kind="turn",
                         prompt_tokens=50,
                         completion_tokens=5,
+                        cost_toman=Decimal("2.25"),
                     ),
                 ]
             )
@@ -262,6 +267,7 @@ class WidgetFlowTest(IntegrationTestCase):
         # the month totals along with both turn rows.
         self.assertEqual(body["month"]["turns"], 2)
         self.assertEqual(body["month"]["total_tokens"], 175)
+        self.assertEqual(body["month"]["cost_toman"], 12.75)
         self.assertEqual(body["by_channel"], {"web": 1, "telegram": 1})
         self.assertEqual(len(body["daily"]), 14)
         self.assertEqual(body["remaining_turns"], 498)
@@ -542,6 +548,197 @@ class OriginTest(IntegrationTestCase):
         self.assertEqual(response.status_code, 404)
         self.assertIn("text/html", response.headers["content-type"])
         self.assertNotIn("detail", response.text)
+
+
+class PlaygroundTest(IntegrationTestCase):
+    def _create_product(self) -> int:
+        with SessionLocal() as session:
+            product = Product(
+                shop_id=self.shop_id,
+                slug="pg-product",
+                title="محصول آزمایشگاه",
+                description="",
+                price=120000,
+                purchase_url="https://shop.example/pg",
+            )
+            session.add(product)
+            session.commit()
+            return product.id
+
+    def test_playground_turn_returns_debug_and_cost_but_stays_out_of_reports(self) -> None:
+        from app.ai.usage import record_usage
+        from app.core.catalog import track_event
+
+        headers = self._auth_headers()
+        unauthenticated = self.client.get("/api/playground/session")
+        self.assertEqual(unauthenticated.status_code, 401)
+
+        product_id = self._create_product()
+        session_response = self.client.get("/api/playground/session", headers=headers)
+        self.assertEqual(session_response.status_code, 200, session_response.text)
+        session_body = session_response.json()
+        self.assertEqual(session_body["message"], "سلام از فروشگاه تست")
+        conversation_id = session_body["conversation_id"]
+
+        def fake_turn(session, conversation, shop, user_text):
+            record_usage(
+                "gpt-4o-mini", SimpleNamespace(prompt_tokens=1000, completion_tokens=100)
+            )
+            track_event(
+                session,
+                shop.id,
+                conversation.id,
+                "product_view",
+                metadata={"product_id": product_id},
+            )
+            conversation.state = {
+                **(conversation.state or {}),
+                "stage": "considering",
+                "intent": "search_product",
+                "explore_filters": {"max_price": 500000},
+                "last_suggested_product_ids": [product_id],
+            }
+            return "پاسخ آزمایشگاه"
+
+        with patch("app.core.chat.run_turn", side_effect=fake_turn):
+            response = self.client.post(
+                "/api/playground/message", headers=headers, json={"message": "سلام"}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["conversation_id"], conversation_id)
+        self.assertEqual(body["message"], "پاسخ آزمایشگاه")
+        self.assertEqual(body["mode"], "explore")
+        self.assertEqual(body["stage"], "considering")
+        self.assertEqual(body["state"]["intent"], "search_product")
+        self.assertEqual(body["state"]["explore_filters"], {"max_price": 500000})
+        self.assertEqual([p["id"] for p in body["products"]], [product_id])
+        # 1000 prompt * $0.15/M + 100 completion * $0.60/M = $0.00021 * 300,000 = 63 toman.
+        self.assertEqual(
+            body["usage"],
+            {
+                "prompt_tokens": 1000,
+                "completion_tokens": 100,
+                "embedding_tokens": 0,
+                "cost_toman": 63.0,
+            },
+        )
+
+        with SessionLocal() as session:
+            turn = (
+                session.query(UsageRecord)
+                .filter(UsageRecord.conversation_id == conversation_id, UsageRecord.kind == "turn")
+                .one()
+            )
+            self.assertEqual(turn.cost_toman, Decimal("63.00"))
+            self.assertEqual(turn.prompt_tokens, 1000)
+            self.assertEqual(turn.completion_tokens, 100)
+
+        # Playground conversations and their events never leak into customer-facing views.
+        conversations = self.client.get("/api/conversations", headers=headers)
+        self.assertEqual(conversations.status_code, 200)
+        self.assertEqual(conversations.json(), [])
+        detail = self.client.get(f"/api/conversations/{conversation_id}", headers=headers)
+        self.assertEqual(detail.status_code, 404)
+
+        summary = self.client.get("/api/reports/summary", headers=headers).json()
+        self.assertEqual(summary["recent_conversations"], [])
+        self.assertEqual(summary["event_counts"], {})
+        view_stats = next(p for p in summary["products"] if p["product_id"] == product_id)
+        self.assertEqual(view_stats["views"], 0)
+
+        # The turn still counts against the shop's quota and cost for the month.
+        usage = self.client.get("/api/usage", headers=headers).json()
+        self.assertEqual(usage["month"]["turns"], 1)
+        self.assertEqual(usage["month"]["cost_toman"], 63.0)
+        self.assertEqual(usage["by_channel"], {"web": 1})
+
+    def test_playground_reset_starts_a_new_conversation(self) -> None:
+        headers = self._auth_headers()
+        first = self.client.get("/api/playground/session", headers=headers).json()
+        second = self.client.post("/api/playground/reset", headers=headers)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertNotEqual(second.json()["conversation_id"], first["conversation_id"])
+        self.assertEqual(second.json()["message"], "سلام از فروشگاه تست")
+
+    def test_conversation_rolls_over_after_turn_cap(self) -> None:
+        from app.config import settings
+
+        headers = self._auth_headers()
+        first = self.client.get("/api/playground/session", headers=headers).json()[
+            "conversation_id"
+        ]
+
+        with (
+            patch.object(settings, "max_turns_per_conversation", 1),
+            patch("app.core.chat.run_turn", return_value="پاسخ"),
+        ):
+            one = self.client.post(
+                "/api/playground/message", headers=headers, json={"message": "پیام اول"}
+            )
+            two = self.client.post(
+                "/api/playground/message", headers=headers, json={"message": "پیام دوم"}
+            )
+
+        self.assertEqual(one.status_code, 200, one.text)
+        self.assertEqual(two.status_code, 200, two.text)
+        self.assertEqual(one.json()["conversation_id"], first)
+        rolled_id = two.json()["conversation_id"]
+        self.assertNotEqual(rolled_id, first)
+
+        with SessionLocal() as session:
+            identity = (
+                session.query(ChannelIdentity)
+                .filter(
+                    ChannelIdentity.shop_id == self.shop_id,
+                    ChannelIdentity.channel == ChannelType.web,
+                    ChannelIdentity.external_id == "playground",
+                )
+                .one()
+            )
+            self.assertEqual(identity.active_conversation_id, rolled_id)
+            self.assertEqual(session.query(Conversation).count(), 2)
+
+        # The session endpoint now continues the rolled-over conversation.
+        reloaded = self.client.get("/api/playground/session", headers=headers).json()
+        self.assertEqual(reloaded["conversation_id"], rolled_id)
+
+    def test_conversation_rolls_over_after_cost_cap(self) -> None:
+        from app.ai.pricing import toman_cost
+        from app.ai.usage import record_usage
+        from app.config import settings
+
+        headers = self._auth_headers()
+        first = self.client.get("/api/playground/session", headers=headers).json()[
+            "conversation_id"
+        ]
+
+        def expensive_turn(*_args):
+            record_usage(
+                "gpt-4o-mini", SimpleNamespace(prompt_tokens=1_000_000, completion_tokens=0)
+            )
+            return "پاسخ گران"
+
+        # One 1M-prompt-token turn costs 45,000 toman with the default price table, far above
+        # the 3,000-toman conversation ceiling, so the next message must roll over.
+        self.assertEqual(float(toman_cost("gpt-4o-mini", 1_000_000, 0)), 45_000.0)
+        with (
+            patch.object(settings, "max_cost_per_conversation_toman", 3000.0),
+            patch("app.core.chat.run_turn", side_effect=expensive_turn),
+        ):
+            one = self.client.post(
+                "/api/playground/message", headers=headers, json={"message": "پیام اول"}
+            )
+            two = self.client.post(
+                "/api/playground/message", headers=headers, json={"message": "پیام دوم"}
+            )
+
+        self.assertEqual(one.status_code, 200, one.text)
+        self.assertEqual(two.status_code, 200, two.text)
+        self.assertEqual(one.json()["conversation_id"], first)
+        self.assertNotEqual(two.json()["conversation_id"], first)
+        self.assertGreater(one.json()["usage"]["cost_toman"], 0)
 
 
 @requires_integration

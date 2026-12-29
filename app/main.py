@@ -15,7 +15,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.api import auth, conversations, faqs, products, reports, shop, uploads, usage, widget
+from app.api import (
+    auth,
+    conversations,
+    faqs,
+    playground,
+    products,
+    reports,
+    shop,
+    uploads,
+    usage,
+    widget,
+)
 from app.config import settings
 from app.core.checkout import verify_checkout
 from app.core.origins import is_origin_allowed
@@ -44,6 +55,7 @@ app.include_router(reports.router)
 app.include_router(usage.router)
 app.include_router(uploads.router)
 app.include_router(conversations.router)
+app.include_router(playground.router)
 app.include_router(widget.router)
 
 

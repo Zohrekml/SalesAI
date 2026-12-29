@@ -23,7 +23,8 @@ from app.core.catalog import (
 )
 from app.core.catalog import CatalogService
 from app.core.chat import ChatService
-from app.core.quota import QuotaExceeded
+from app.core.plans import plan_for
+from app.core.quota import Admission, QuotaExceeded
 from app.db.base import SessionLocal
 from app.db.models import (
     ChannelType,
@@ -398,6 +399,137 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
             return
         await update.message.reply_text(turn.text)
+    finally:
+        session.close()
+
+
+NEED_START_TEXT = "لطفاً ابتدا از لینک فروشگاه یا محصول وارد شوید (/start <لینک>)."
+SERVICE_DOWN_TEXT = "سرویس پاسخ‌گویی موقتاً در دسترس نیست. لطفاً بعداً تلاش کنید."
+
+
+async def newchat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    session = SessionLocal()
+    try:
+        active = ChatService.find_active(
+            session, ChannelType.telegram, str(update.effective_user.id)
+        )
+        if active is None:
+            await update.message.reply_text(NEED_START_TEXT)
+            return
+        identity, conversation = active
+        shop = session.get(Shop, conversation.shop_id)
+        try:
+            turn = ChatService.start(session, identity, shop, None)
+        except QuotaExceeded as exc:
+            await update.message.reply_text(exc.detail)
+            return
+        except Exception:
+            logger.exception("telegram newchat failed for shop %s", shop.id)
+            await update.message.reply_text(SERVICE_DOWN_TEXT)
+            return
+        await update.message.reply_text("گفتگوی جدید شروع شد.\n\n" + turn.text)
+    finally:
+        session.close()
+
+
+async def history_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    session = SessionLocal()
+    try:
+        active = ChatService.find_active(
+            session, ChannelType.telegram, str(update.effective_user.id)
+        )
+        if active is None:
+            await update.message.reply_text(NEED_START_TEXT)
+            return
+        identity, _ = active
+        conversations = session.scalars(
+            select(Conversation)
+            .where(Conversation.channel_identity_id == identity.id)
+            .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+            .limit(8)
+        ).all()
+        if not conversations:
+            await update.message.reply_text("هنوز گفتگویی ثبت نشده است.")
+            return
+        rows = []
+        for conversation in conversations:
+            mode_label = "فروش" if conversation.mode == ConversationMode.sales else "مشاوره"
+            when = conversation.created_at.strftime("%m/%d %H:%M") if conversation.created_at else ""
+            marker = " (فعال)" if identity.active_conversation_id == conversation.id else ""
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{when} · {mode_label}{marker}",
+                        callback_data=f"nav:resume:{conversation.id}",
+                    )
+                ]
+            )
+        await update.message.reply_text(
+            "یکی از گفتگوهای قبلی را برای ادامه انتخاب کنید:",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+    finally:
+        session.close()
+
+
+async def usage_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    session = SessionLocal()
+    try:
+        active = ChatService.find_active(
+            session, ChannelType.telegram, str(update.effective_user.id)
+        )
+        if active is None:
+            await update.message.reply_text(NEED_START_TEXT)
+            return
+        _, conversation = active
+        shop = session.get(Shop, conversation.shop_id)
+        plan = plan_for(shop)
+        daily = Admission.daily_turns(session, shop.id)
+        month = Admission.month_usage(session, shop.id)
+        remaining = max(plan.monthly_turns - month.turns, 0)
+        await update.message.reply_text(
+            "\n".join(
+                [
+                    "📊 مصرف و سهمیه",
+                    f"پلن: {plan.label}",
+                    f"امروز: {daily:,} از {plan.daily_turns:,} گفتگو",
+                    f"این ماه: {month.turns:,} از {plan.monthly_turns:,} گفتگو",
+                    f"باقیماندهٔ این ماه: {remaining:,} گفتگو",
+                    f"هزینهٔ مدل این ماه: {month.cost_toman:,.0f} تومان",
+                ]
+            )
+        )
+    finally:
+        session.close()
+
+
+async def nav_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    data = query.data or ""
+    await query.answer()
+    if not data.startswith("nav:resume:"):
+        return
+    session = SessionLocal()
+    try:
+        try:
+            conversation_id = int(data.rsplit(":", 1)[-1])
+        except ValueError:
+            return
+        active = ChatService.find_active(
+            session, ChannelType.telegram, str(update.effective_user.id)
+        )
+        if active is None:
+            return
+        identity, _ = active
+        conversation = session.get(Conversation, conversation_id)
+        if conversation is None or conversation.channel_identity_id != identity.id:
+            await query.message.reply_text("این گفتگو پیدا نشد.")
+            return
+        identity.active_conversation_id = conversation.id
+        session.add(identity)
+        session.commit()
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text("این گفتگو فعال شد؛ پیام بعدی شما در همین گفتگو ثبت می‌شود.")
     finally:
         session.close()
 

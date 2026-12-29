@@ -1,5 +1,6 @@
 import enum
 from datetime import datetime
+from decimal import Decimal
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
@@ -135,6 +136,18 @@ class ChannelIdentity(Base):
     shop_id: Mapped[int] = mapped_column(ForeignKey("shops.id"), index=True)
     channel: Mapped[ChannelType] = mapped_column(Enum(ChannelType))
     external_id: Mapped[str] = mapped_column(String(128))
+    # Which conversation the next Telegram message/history "resume" continues. Null = the most
+    # recently created conversation for this identity (legacy behaviour).
+    active_conversation_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            "conversations.id",
+            name="fk_channel_identities_active_conversation_id",
+            ondelete="SET NULL",
+            use_alter=True,
+        ),
+        nullable=True,
+        index=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
     )
@@ -222,6 +235,10 @@ class UsageRecord(Base):
     model: Mapped[str | None] = mapped_column(String(64), nullable=True)
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    embedding_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cost_toman: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0"), server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
     )
