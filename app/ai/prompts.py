@@ -223,3 +223,29 @@ def build_product_agent_prompt(
         objection=objection or "ندارد",
         context_json=json.dumps(context, ensure_ascii=False),
     )
+
+
+SUMMARY_PROMPT = """تو خلاصه‌ساز گفتگوی فروش برای یک دستیار فروش فارسی‌زبان هستی.
+گفتگوی قبلی مشتری و فروشنده را به‌صورت فشرده و دقیق خلاصه کن تا در ادامهٔ گفتگو به‌عنوان حافظه استفاده شود.
+
+قوانین:
+1. فقط واقعیت‌های موجود در گفتگو را بنویس؛ چیزی از خودت اضافه نکن.
+2. این موارد را اگر مطرح شده‌اند حتماً نگه دار: نیاز و هدف مشتری، بودجه یا محدودهٔ قیمت، برند/دستهٔ
+   موردعلاقه، ویژگی‌های مهم، محصولات پیشنهادشده/مقایسه‌شده/ردشده (با نام دقیق)، مخالفت‌ها
+   (قیمت/تردید/تعجیل) و پاسخ‌ها، مرحلهٔ تصمیم خرید و هر توافق یا سؤال باز.
+3. قیمت‌ها و اعداد را دقیق نگه دار.
+4. حداکثر ۶ جمله یا چند بولت کوتاه؛ بدون مقدمه و بدون تعارف.
+
+{previous_summary_block}"""
+
+
+def build_summary_prompt(previous_summary: str | None = None) -> str:
+    """Prompt for folding older conversation messages into a running summary. The previous
+    summary (if any) is carried in the system prompt so each update is incremental."""
+    previous_block = (
+        "خلاصهٔ قبلی (آن را با اطلاعات گفتگوی جدید به‌روز کن و موارد قدیمی مهم را نگه دار):\n"
+        f"{previous_summary.strip()}\n"
+        if previous_summary and previous_summary.strip()
+        else ""
+    )
+    return SUMMARY_PROMPT.format(previous_summary_block=previous_block)

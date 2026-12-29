@@ -75,7 +75,8 @@ def analyze_intent(state: SalesAgentState, config: RunnableConfig) -> dict:
         current_stage=state.get("stage"),
         recent_product_titles=[p.title for p in recent_products],
     )
-    raw = complete(prompt, history, user_text)
+    # Internal classification: never stream its raw JSON to the customer.
+    raw = complete(prompt, history, user_text, allow_stream=False)
     parsed = parse_analyze_intent_response(raw, fallback_mode=current_mode, fallback_stage=state.get("stage"))
 
     new_mode = parsed["mode"]

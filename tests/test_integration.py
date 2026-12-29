@@ -11,6 +11,7 @@ Local run on Windows (after `docker compose up -d` and creating a `sales_assista
     $env:TEST_DATABASE_URL="postgresql+psycopg://postgres:postgres@localhost:5432/sales_assistant_test"
     .venv\\Scripts\\python.exe -m unittest discover -s tests -p "test_integration*.py" -v
 """
+import json
 import os
 import sys
 import unittest
@@ -739,6 +740,236 @@ class PlaygroundTest(IntegrationTestCase):
         self.assertEqual(one.json()["conversation_id"], first)
         self.assertNotEqual(two.json()["conversation_id"], first)
         self.assertGreater(one.json()["usage"]["cost_toman"], 0)
+
+
+class SummarizationTest(IntegrationTestCase):
+    def test_long_conversation_is_summarized_and_summary_is_injected(self) -> None:
+        from app.config import settings
+        from app.orchestrator import graph as graph_module
+
+        headers = self._auth_headers()
+        self.client.get("/api/playground/session", headers=headers)
+
+        captured: list[dict] = []
+
+        def fake_invoke(turn_state, config=None):
+            captured.append(turn_state)
+            return {
+                "messages": [{"role": "assistant", "content": "پاسخ تست"}],
+                "mode": "explore",
+                "stage": "browsing",
+            }
+
+        fake_graph = SimpleNamespace(invoke=fake_invoke)
+        with (
+            patch.object(settings, "summary_trigger_messages", 4),
+            patch.object(settings, "summary_keep_recent", 2),
+            patch("app.orchestrator.graph.complete", return_value="خلاصهٔ تست") as summarize,
+            patch("app.orchestrator.graph._compiled_graph", fake_graph),
+        ):
+            for index in range(1, 5):
+                response = self.client.post(
+                    "/api/playground/message",
+                    headers=headers,
+                    json={"message": f"پیام مشتری {index}"},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+
+        # Trigger is 4 messages / keep 2: before the 3rd send there are 5 messages (welcome +
+        # 2 turns), so messages 1-3 are folded into the summary and 2 recent ones stay raw.
+        summarize.assert_called_once()
+        _prompt, _history, transcript = summarize.call_args.args
+        self.assertIn("فروشنده: سلام از فروشگاه تست", transcript)
+        self.assertIn("مشتری: پیام مشتری 1", transcript)
+        self.assertNotIn("پیام مشتری 3", transcript)
+
+        # Turn 3 prompt got the summary as a system message plus the two recent raw messages.
+        third_messages = captured[2]["messages"]
+        self.assertEqual(third_messages[0]["role"], "system")
+        self.assertIn("خلاصهٔ تست", third_messages[0]["content"])
+        raw_contents = [m["content"] for m in third_messages[1:-1]]
+        self.assertEqual(raw_contents, ["پیام مشتری 2", "پاسخ تست"])
+        # The summary call itself is not fed back to the graph as a normal message.
+        self.assertEqual(captured[2]["summary"], "خلاصهٔ تست")
+
+        # The 4th turn is still within the window: no new summary call, summary still injected.
+        self.assertIn("خلاصهٔ تست", captured[3]["messages"][0]["content"])
+
+        with SessionLocal() as session:
+            conversation = (
+                session.query(Conversation)
+                .filter(Conversation.channel_identity_id.isnot(None))
+                .order_by(Conversation.id.desc())
+                .first()
+            )
+            self.assertEqual(conversation.state.get("summary"), "خلاصهٔ تست")
+            self.assertEqual(conversation.state.get("summarized_until_id"), 3)
+
+
+def _parse_sse(text: str) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    for block in text.split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+class StreamTest(IntegrationTestCase):
+    def _create_product(self) -> int:
+        with SessionLocal() as session:
+            product = Product(
+                shop_id=self.shop_id,
+                slug="stream-product",
+                title="محصول استریم",
+                description="",
+                price=120000,
+                purchase_url="https://shop.example/stream",
+            )
+            session.add(product)
+            session.commit()
+            return product.id
+
+    def test_widget_stream_emits_deltas_then_done_payload(self) -> None:
+        from app.ai.streaming import emit_delta
+        from app.ai.usage import record_usage
+
+        self._open_session()
+        product_id = self._create_product()
+
+        def fake_turn(session, conversation, shop, user_text):
+            emit_delta("سلام ")
+            emit_delta("دنیا")
+            record_usage(
+                "gpt-4o-mini", SimpleNamespace(prompt_tokens=1000, completion_tokens=100)
+            )
+            conversation.state = {
+                **(conversation.state or {}),
+                "mode": "explore",
+                "stage": "considering",
+                "last_suggested_product_ids": [product_id],
+            }
+            return "سلام دنیا"
+
+        with patch("app.core.chat.run_turn", side_effect=fake_turn):
+            response = self.client.post(
+                "/api/widget/test-shop/stream", json={"message": "سلام"}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("text/event-stream", response.headers["content-type"])
+        events = _parse_sse(response.text)
+        deltas = [data["text"] for name, data in events if name == "delta"]
+        self.assertEqual(deltas, ["سلام ", "دنیا"])
+        done = next(data for name, data in events if name == "done")
+        self.assertEqual(done["message"], "سلام دنیا")
+        self.assertEqual(done["mode"], "explore")
+        self.assertEqual(done["stage"], "considering")
+        self.assertEqual([p["id"] for p in done["products"]], [product_id])
+        self.assertTrue(done["visitor_token"])
+        self.assertEqual(
+            done["usage"],
+            {
+                "prompt_tokens": 1000,
+                "completion_tokens": 100,
+                "embedding_tokens": 0,
+                "cost_toman": 63.0,
+            },
+        )
+
+        with SessionLocal() as session:
+            turn = (
+                session.query(UsageRecord)
+                .filter(
+                    UsageRecord.conversation_id == done["conversation_id"],
+                    UsageRecord.kind == "turn",
+                )
+                .one()
+            )
+            self.assertEqual(turn.cost_toman, Decimal("63.00"))
+            conversation = session.get(Conversation, done["conversation_id"])
+            self.assertEqual(conversation.state["stage"], "considering")
+
+    def test_widget_stream_reports_quota_as_an_sse_error_event(self) -> None:
+        self._open_session()
+        with SessionLocal() as session:
+            session.add_all(
+                [UsageRecord(shop_id=self.shop_id, kind="turn") for _ in range(50)]
+            )
+            session.commit()
+
+        with patch("app.core.chat.run_turn", return_value="نباید") as run_turn:
+            response = self.client.post(
+                "/api/widget/test-shop/stream", json={"message": "سلام"}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        events = _parse_sse(response.text)
+        self.assertEqual([name for name, _ in events], ["error"])
+        detail = events[0][1]["detail"]
+        self.assertIn("امروز", detail)
+        self.assertIn("retry_after", events[0][1])
+        run_turn.assert_not_called()
+
+    def test_widget_stream_turn_failure_is_an_sse_error_event(self) -> None:
+        self._open_session()
+        with patch("app.core.chat.run_turn", side_effect=RuntimeError("llm down")):
+            response = self.client.post(
+                "/api/widget/test-shop/stream", json={"message": "سلام"}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        events = _parse_sse(response.text)
+        self.assertEqual([name for name, _ in events], ["error"])
+        self.assertIn("در دسترس نیست", events[0][1]["detail"])
+
+    def test_playground_stream_emits_deltas_then_done_payload(self) -> None:
+        from app.ai.streaming import emit_delta
+        from app.ai.usage import record_usage
+
+        headers = self._auth_headers()
+        self.client.get("/api/playground/session", headers=headers)
+        product_id = self._create_product()
+
+        def fake_turn(session, conversation, shop, user_text):
+            emit_delta("چند ")
+            emit_delta("جمله")
+            record_usage(
+                "gpt-4o-mini", SimpleNamespace(prompt_tokens=1000, completion_tokens=100)
+            )
+            conversation.state = {
+                **(conversation.state or {}),
+                "stage": "ready_to_buy",
+                "intent": "buy_intent",
+                "last_suggested_product_ids": [product_id],
+            }
+            return "چند جمله"
+
+        with patch("app.core.chat.run_turn", side_effect=fake_turn):
+            response = self.client.post(
+                "/api/playground/stream", headers=headers, json={"message": "سلام"}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("text/event-stream", response.headers["content-type"])
+        events = _parse_sse(response.text)
+        self.assertEqual(
+            [data["text"] for name, data in events if name == "delta"], ["چند ", "جمله"]
+        )
+        done = next(data for name, data in events if name == "done")
+        self.assertEqual(done["message"], "چند جمله")
+        self.assertEqual(done["stage"], "ready_to_buy")
+        self.assertEqual(done["state"]["intent"], "buy_intent")
+        self.assertEqual([p["id"] for p in done["products"]], [product_id])
+        self.assertEqual(done["usage"]["cost_toman"], 63.0)
 
 
 @requires_integration

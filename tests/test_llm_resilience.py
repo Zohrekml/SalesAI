@@ -11,6 +11,7 @@ setup_test_env()
 
 from app.ai import llm as llm_module  # noqa: E402
 from app.ai.breaker import CircuitBreaker  # noqa: E402
+from app.ai.streaming import capture_deltas, current_delta_sink  # noqa: E402
 from app.config import settings  # noqa: E402
 
 
@@ -204,6 +205,158 @@ class ChatFailoverTest(unittest.TestCase):
 
         with self.assertRaises(llm_module.LLMUnavailable):
             llm_module.complete("sys", [], "سلام")
+
+
+def _stream_chunk(text: str | None):
+    choices = [SimpleNamespace(delta=SimpleNamespace(content=text))] if text is not None else []
+    return SimpleNamespace(choices=choices, usage=None)
+
+
+def _usage_chunk(prompt: int, completion: int):
+    return SimpleNamespace(
+        choices=[],
+        usage=SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion),
+    )
+
+
+def _stream_outcome(items: list):
+    def generator():
+        for item in items:
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    return generator()
+
+
+class FakeStreamCompletions:
+    def __init__(self, outcomes: list) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[dict] = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class FakeStreamClient:
+    def __init__(self, outcomes: list) -> None:
+        self.completions = FakeStreamCompletions(outcomes)
+        self.chat = SimpleNamespace(completions=self.completions)
+
+
+class ChatStreamTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self.breaker = CircuitBreaker(failure_threshold=2, reset_seconds=30, clock=self.clock)
+        self.record_usage = patch.object(llm_module, "record_usage").start()
+        self.addCleanup(patch.stopall)
+        self._original_links = llm_module.links
+        self._original_breaker = llm_module.breaker
+        self.addCleanup(self._reset_llm)
+        patch.object(llm_module, "breaker", self.breaker).start()
+
+    def _reset_llm(self) -> None:
+        llm_module.links = self._original_links
+        llm_module.breaker = self._original_breaker
+
+    def _wire(self, primary_outcomes: list, fallback_outcomes: list | None = None):
+        primary = FakeStreamClient(primary_outcomes)
+        links = [llm_module.ChatLink("primary", "model-a", primary)]
+        fallback = None
+        if fallback_outcomes is not None:
+            fallback = FakeStreamClient(fallback_outcomes)
+            links.append(llm_module.ChatLink("fallback", "model-b", fallback))
+        llm_module.links = links
+        return primary, fallback
+
+    def test_complete_streams_deltas_to_the_active_sink(self) -> None:
+        primary, _ = self._wire([_stream_outcome([_stream_chunk("سلام "), _stream_chunk("دنیا")])])
+        deltas: list[str] = []
+
+        with capture_deltas(deltas.append):
+            result = llm_module.complete("sys", [], "سلام")
+
+        self.assertEqual(result, "سلام دنیا")
+        self.assertEqual(deltas, ["سلام ", "دنیا"])
+        self.assertTrue(primary.completions.calls[0]["stream"])
+        self.assertEqual(primary.completions.calls[0]["max_tokens"], settings.llm_max_tokens)
+        # No usage chunk from the provider -> estimated usage was recorded so metering works.
+        self.record_usage.assert_called_once()
+        model, usage = self.record_usage.call_args.args
+        self.assertEqual(model, "model-a")
+        self.assertGreater(usage.prompt_tokens, 0)
+        self.assertGreater(usage.completion_tokens, 0)
+
+    def test_provider_usage_chunk_wins_over_estimation(self) -> None:
+        self._wire(
+            [
+                _stream_outcome(
+                    [_stream_chunk("ok"), _usage_chunk(prompt=7, completion=3)]
+                )
+            ]
+        )
+        deltas: list[str] = []
+        with capture_deltas(deltas.append):
+            llm_module.complete("sys", [], "سلام")
+
+        _model, usage = self.record_usage.call_args.args
+        self.assertEqual((usage.prompt_tokens, usage.completion_tokens), (7, 3))
+        self.assertEqual(deltas, ["ok"])
+
+    def test_failover_before_first_token_uses_fallback(self) -> None:
+        primary, fallback = self._wire(
+            [_stream_outcome([ProviderFault("down", 503)])],
+            [_stream_outcome([_stream_chunk("از پشتیبان")])],
+        )
+        deltas: list[str] = []
+        with capture_deltas(deltas.append):
+            result = llm_module.complete("sys", [], "سلام")
+
+        self.assertEqual(result, "از پشتیبان")
+        self.assertEqual(deltas, ["از پشتیبان"])
+        self.assertEqual(len(primary.completions.calls), 1)
+        self.assertEqual(len(fallback.completions.calls), 1)
+        self.assertEqual(self.record_usage.call_args.args[0], "model-b")
+
+    def test_mid_stream_failure_does_not_duplicate_text_on_fallback(self) -> None:
+        primary, fallback = self._wire(
+            [
+                _stream_outcome(
+                    [_stream_chunk("نیمه "), ProviderFault("connection reset", 503)]
+                )
+            ],
+            [_stream_outcome([_stream_chunk("پشتیبان")])],
+        )
+        deltas: list[str] = []
+        with self.assertRaises(llm_module.LLMUnavailable):
+            with capture_deltas(deltas.append):
+                llm_module.complete("sys", [], "سلام")
+
+        self.assertEqual(deltas, ["نیمه "])
+        self.assertEqual(len(fallback.completions.calls), 0)
+        self.assertEqual(self.breaker.is_open("primary"), False)  # only 1 failure so far
+        self.record_usage.assert_not_called()
+
+    def test_allow_stream_false_keeps_internal_calls_non_streaming(self) -> None:
+        non_streaming = FakeClient([_response("JSON خام")])
+        llm_module.links = [llm_module.ChatLink("primary", "model-a", non_streaming)]
+        deltas: list[str] = []
+        with capture_deltas(deltas.append):
+            result = llm_module.complete("sys", [], "سلام", allow_stream=False)
+
+        self.assertEqual(result, "JSON خام")
+        self.assertEqual(deltas, [])
+        self.assertNotIn("stream", non_streaming.completions.calls[0])
+
+    def test_capture_deltas_resets_after_an_exception(self) -> None:
+        with self.assertRaises(RuntimeError):
+            with capture_deltas(lambda _text: None):
+                raise RuntimeError("boom")
+        self.assertIsNone(current_delta_sink())
 
 
 if __name__ == "__main__":

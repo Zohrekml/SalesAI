@@ -27,6 +27,20 @@ async function handler(
     return new NextResponse(null, { status: res.status });
   }
 
+  // SSE / streaming responses must pass through chunk-by-chunk; buffering them would defeat
+  // token streaming in the playground (or any future streaming endpoint).
+  const responseContentType = res.headers.get("Content-Type") ?? "";
+  if (responseContentType.includes("text/event-stream") && res.body) {
+    return new NextResponse(res.body, {
+      status: res.status,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  }
+
   const buffer = await res.arrayBuffer();
   const headers: Record<string, string> = {
     "Content-Type": res.headers.get("Content-Type") ?? "application/json",

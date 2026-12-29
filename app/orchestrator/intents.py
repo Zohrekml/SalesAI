@@ -218,8 +218,24 @@ def extract_price_filter(text: str) -> int | None:
     return int(max(candidates, key=lambda candidate: (candidate[0], candidate[1]))[1])
 
 
+_CATEGORY_SPACE_RE = re.compile(r"[\s\u200c\u200d\u200e\u200f]+")
+
+
+def _normalize_category_text(value: str) -> str:
+    # Match regardless of ZWNJ/spacing ("لپ‌تاپ" vs "لپ تاپ") and Arabic vs Persian letters.
+    value = (
+        value.replace("ي", "ی")
+        .replace("ك", "ک")
+        .replace("ة", "ه")
+        .replace("\u200c", " ")
+    )
+    return _CATEGORY_SPACE_RE.sub(" ", value).strip().lower()
+
+
 def extract_category_filter(text: str, categories: list[str]) -> str | None:
+    normalized_text = _normalize_category_text(text)
     for category in categories:
-        if category in text:
+        normalized_category = _normalize_category_text(category)
+        if normalized_category and normalized_category in normalized_text:
             return category
     return None

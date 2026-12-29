@@ -15,6 +15,8 @@ class SalesAgentState(TypedDict, total=False):
     shop_id: int
     mode: Mode
     product_id: int | None
+    # خلاصهٔ پیام‌های قدیمی‌ترِ گفتگو (وقتی تعداد پیام‌ها از آستانه بگذرد ساخته می‌شود)
+    summary: str | None
 
     # retrieval — per-turn scratch, reset to [] at the start of every turn
     retrieved_context: Annotated[list[dict], operator.add]
@@ -42,6 +44,7 @@ PERSISTED_FIELDS = (
     "value_driver",
     "objection",
     "last_suggested_product_ids",
+    "summary",
 )
 
 
@@ -56,6 +59,7 @@ def initial_state(shop_id: int, mode: Mode, product_id: int | None) -> dict:
         "product_id": product_id,
         "explore_filters": {},
         "intent": None,
+        "summary": None,
         "stage": "browsing",
         "value_driver": None,
         "objection": None,

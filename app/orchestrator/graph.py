@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -5,12 +6,23 @@ from langgraph.graph import END, START, StateGraph
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.ai.llm import complete
+from app.ai.prompts import build_summary_prompt
+from app.config import settings
 from app.core.state_store import RedisStateStore
 from app.db.models import Conversation, ConversationMode, Message, MessageRole, Shop
 from app.orchestrator import nodes
 from app.orchestrator.state import SalesAgentState, to_persisted_dict
 
-HISTORY_LIMIT = 12
+logger = logging.getLogger(__name__)
+
+# Upper bound on raw messages sent to the model in one turn. Normally the summarizer keeps the
+# unsummarized window at or below `settings.summary_trigger_messages`; this only kicks in when
+# the summary LLM call keeps failing, so a broken summarizer can never blow up the prompt.
+HISTORY_HARD_LIMIT = 24
+SUMMARY_MESSAGE_CLIP = 400
+SUMMARY_TRANSCRIPT_CHAR_LIMIT = 6000
+SUMMARY_MAX_MESSAGES_PER_CALL = 40
 
 
 def _build_graph():
@@ -98,27 +110,116 @@ def _load_persisted_state(shop: Shop, conversation: Conversation) -> dict:
         "mode": state.get("mode") or default_mode,
         "product_id": state.get("product_id") or conversation.product_id,
         "explore_filters": state.get("explore_filters", {}),
+        "intent": state.get("intent"),
         "stage": state.get("stage", "browsing"),
         "value_driver": state.get("value_driver"),
         "objection": state.get("objection"),
         "last_suggested_product_ids": state.get("last_suggested_product_ids", []),
+        "summary": state.get("summary"),
+        "summarized_until_id": state.get("summarized_until_id", 0),
     }
 
 
-def run_turn(session: Session, conversation: Conversation, shop: Shop, user_text: str) -> str:
-    history_rows = session.scalars(
+def summarize_if_needed(
+    session: Session,
+    conversation_id: int,
+    current_summary: str | None,
+    until_id: int,
+) -> tuple[str | None, int, list[Message]]:
+    """Returns (summary, summarized_until_id, unsummarized_messages oldest→newest).
+
+    Once more than `settings.summary_trigger_messages` messages have arrived since the last
+    summary, folds all but the newest `settings.summary_keep_recent` into the running summary
+    with one LLM call. A failed or empty summary call is logged and leaves the previous summary
+    and cursor untouched (the next turn retries); it never fails the customer's turn."""
+    rows = session.scalars(
         select(Message)
-        .where(Message.conversation_id == conversation.id)
-        .order_by(Message.created_at.desc())
-        .limit(HISTORY_LIMIT)
+        .where(Message.conversation_id == conversation_id)
+        .order_by(Message.created_at.asc(), Message.id.asc())
     ).all()
-    history = [{"role": m.role.value, "content": m.content} for m in reversed(history_rows)]
+    unsummarized = [m for m in rows if m.id > until_id]
+    if len(unsummarized) <= settings.summary_trigger_messages:
+        return current_summary, until_id, unsummarized
+
+    cutoff = len(unsummarized) - settings.summary_keep_recent
+    to_summarize = unsummarized[:cutoff]
+    if len(to_summarize) > SUMMARY_MAX_MESSAGES_PER_CALL:
+        to_summarize = to_summarize[-SUMMARY_MAX_MESSAGES_PER_CALL:]
+    lines: list[str] = []
+    for message in to_summarize:
+        speaker = "مشتری" if message.role == MessageRole.user else "فروشنده"
+        content = (message.content or "").strip()
+        if len(content) > SUMMARY_MESSAGE_CLIP:
+            content = content[:SUMMARY_MESSAGE_CLIP] + "…"
+        lines.append(f"{speaker}: {content}")
+    transcript = "\n".join(lines)
+    if len(transcript) > SUMMARY_TRANSCRIPT_CHAR_LIMIT:
+        transcript = transcript[-SUMMARY_TRANSCRIPT_CHAR_LIMIT:]
+
+    try:
+        new_summary = complete(
+            build_summary_prompt(current_summary),
+            [],
+            transcript,
+            temperature=0.2,
+            max_tokens=settings.summary_max_tokens,
+            allow_stream=False,
+        )
+    except Exception:
+        logger.warning(
+            "conversation summary failed for conversation %s; keeping previous summary",
+            conversation_id,
+            exc_info=True,
+        )
+        return current_summary, until_id, unsummarized
+
+    new_summary = (new_summary or "").strip()
+    if not new_summary:
+        return current_summary, until_id, unsummarized
+
+    new_until_id = to_summarize[-1].id
+    return (
+        new_summary,
+        new_until_id,
+        [m for m in unsummarized if m.id > new_until_id],
+    )
+
+
+def run_turn(session: Session, conversation: Conversation, shop: Shop, user_text: str) -> str:
+    persisted = _load_persisted_state(shop, conversation)
+    summary = persisted.get("summary")
+    try:
+        until_id = int(persisted.get("summarized_until_id") or 0)
+    except (TypeError, ValueError):
+        until_id = 0
+
+    summary, until_id, unsummarized = summarize_if_needed(
+        session, conversation.id, summary, until_id
+    )
+    if len(unsummarized) > HISTORY_HARD_LIMIT:
+        unsummarized = unsummarized[-HISTORY_HARD_LIMIT:]
+
+    history: list[dict] = []
+    if summary:
+        history.append(
+            {
+                "role": "system",
+                "content": (
+                    "خلاصهٔ گفتگوی قبلی با این مشتری (برای زمینه؛ در پاسخ‌گویی از آن استفاده کن "
+                    "و جزئیات دقیق را از پیام‌های اخیر بخوان):\n" + summary
+                ),
+            }
+        )
+    history.extend({"role": m.role.value, "content": m.content} for m in unsummarized)
 
     session.add(Message(conversation_id=conversation.id, role=MessageRole.user, content=user_text))
 
-    persisted = _load_persisted_state(shop, conversation)
+    graph_persisted = {
+        k: v for k, v in persisted.items() if k != "summarized_until_id"
+    }
+    graph_persisted["summary"] = summary
     turn_state: SalesAgentState = {
-        **persisted,
+        **graph_persisted,
         "shop_id": shop.id,
         "messages": history + [{"role": "user", "content": user_text}],
         "retrieved_context": [],
@@ -137,6 +238,9 @@ def run_turn(session: Session, conversation: Conversation, shop: Shop, user_text
     result = _compiled_graph.invoke(turn_state, config=config)
 
     new_persisted = to_persisted_dict(result)
+    # The summary/cursor are managed here (not by graph nodes), so set them explicitly.
+    new_persisted["summary"] = summary
+    new_persisted["summarized_until_id"] = until_id
     RedisStateStore.set(shop.id, conversation.id, new_persisted)
     conversation.state = {**(conversation.state or {}), **new_persisted}
 

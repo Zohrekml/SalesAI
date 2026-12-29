@@ -56,6 +56,21 @@ function stateText(state: Record<string, unknown>, key: string): string | null {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
+function parseSseBlock(raw: string): { event: string; data: unknown } | null {
+  let eventName = "message";
+  const dataLines: string[] = [];
+  for (const line of raw.split("\n")) {
+    if (line.startsWith("event:")) eventName = line.slice(6).trim();
+    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+  }
+  if (dataLines.length === 0) return null;
+  try {
+    return { event: eventName, data: JSON.parse(dataLines.join("\n")) as unknown };
+  } catch {
+    return null;
+  }
+}
+
 function DebugPanel({ turn }: { turn: TurnOut }) {
   const filters = turn.state?.explore_filters;
   const hasFilters = Boolean(
@@ -188,26 +203,103 @@ export default function PlaygroundPage() {
     const text = input.trim();
     if (!text || sending || loading || loadError) return;
     setInput("");
-    setItems((previous) => [...previous, { role: "user", text }]);
+    setItems((previous) => [
+      ...previous,
+      { role: "user", text },
+      { role: "assistant", text: "" },
+    ]);
     setSending(true);
     try {
-      const res = await fetch("/api/proxy/playground/message", {
+      const res = await fetch("/api/proxy/playground/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message: text }),
       });
-      const data = await res.json().catch(() => null);
-      if (!res.ok) {
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => null);
         toast.error(errorText(data?.detail, "ارسال پیام به آزمایشگاه ناموفق بود"));
+        setItems((previous) => {
+          const next = [...previous];
+          const last = next[next.length - 1];
+          if (last && last.role === "assistant" && last.text === "") next.pop();
+          return next;
+        });
         return;
       }
-      const turn = data as TurnOut;
-      setItems((previous) => [
-        ...previous,
-        { role: "assistant", text: turn.message, turn },
-      ]);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      const outcome: { turn: TurnOut | null; error: string | null } = {
+        turn: null,
+        error: null,
+      };
+      const appendDelta = (delta: string) => {
+        if (!delta) return;
+        setItems((previous) => {
+          const next = [...previous];
+          const last = next[next.length - 1];
+          if (last && last.role === "assistant") {
+            next[next.length - 1] = { ...last, text: last.text + delta };
+          }
+          return next;
+        });
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sep = buffer.indexOf("\n\n");
+        while (sep !== -1) {
+          const rawBlock = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          const evt = parseSseBlock(rawBlock);
+          if (evt) {
+            if (evt.event === "delta") {
+              const deltaData = evt.data as { text?: unknown } | null;
+              appendDelta(typeof deltaData?.text === "string" ? deltaData.text : "");
+            } else if (evt.event === "done") {
+              outcome.turn = evt.data as TurnOut;
+            } else if (evt.event === "error") {
+              const errorData = evt.data as { detail?: unknown } | null;
+              outcome.error = errorText(errorData?.detail, "خطا در پاسخ‌گویی");
+            }
+          }
+          sep = buffer.indexOf("\n\n");
+        }
+      }
+
+      if (outcome.turn) {
+        const turn = outcome.turn;
+        setItems((previous) => {
+          const next = [...previous];
+          const last = next[next.length - 1];
+          if (last && last.role === "assistant") {
+            next[next.length - 1] = { role: "assistant", text: turn.message, turn };
+          }
+          return next;
+        });
+      } else if (outcome.error) {
+        const message = outcome.error;
+        setItems((previous) => {
+          const next = [...previous];
+          const last = next[next.length - 1];
+          if (last && last.role === "assistant" && last.text === "") {
+            next[next.length - 1] = { role: "assistant", text: message };
+          } else {
+            next.push({ role: "assistant", text: message });
+          }
+          return next;
+        });
+      }
     } catch {
       toast.error("ارتباط با سرور برقرار نشد؛ دوباره تلاش کنید");
+      setItems((previous) => {
+        const next = [...previous];
+        const last = next[next.length - 1];
+        if (last && last.role === "assistant" && last.text === "") next.pop();
+        return next;
+      });
     } finally {
       setSending(false);
     }

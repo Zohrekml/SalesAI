@@ -237,30 +237,103 @@
     }
   }
 
+  function parseSseBlock(raw) {
+    var eventName = "message";
+    var dataLines = [];
+    raw.split("\n").forEach(function (line) {
+      if (line.indexOf("event:") === 0) { eventName = line.slice(6).trim(); }
+      else if (line.indexOf("data:") === 0) { dataLines.push(line.slice(5).trim()); }
+    });
+    if (!dataLines.length) { return null; }
+    try {
+      return { event: eventName, data: JSON.parse(dataLines.join("\n")) };
+    } catch (e) {
+      return null;
+    }
+  }
+
   async function send(text) {
     addRow("user", text);
     setBusy(true);
     showTyping();
+    var bubble = null;
     try {
-      var response = await fetch(api + "/message", {
+      if (window.ReadableStream && window.TextDecoder) {
+        var response = await fetch(api + "/stream", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: visitorHeaders(),
+          body: JSON.stringify({ message: text })
+        });
+        if (!response.ok) {
+          var errData = await response.json().catch(function () { return null; });
+          hideTyping();
+          addRow("bot", messageToText(errData && errData.detail, "خطا در ارسال پیام. لطفاً دوباره تلاش کنید."));
+          if (response.status === 409) { setTimeout(loadSession, 800); }
+          return;
+        }
+        hideTyping();
+        bubble = addRow("bot", "");
+        var reader = response.body.getReader();
+        var decoder = new TextDecoder("utf-8");
+        var buffer = "";
+        var doneData = null;
+        var errorText = null;
+        while (true) {
+          var chunk = await reader.read();
+          if (chunk.done) { break; }
+          buffer += decoder.decode(chunk.value, { stream: true });
+          var sep;
+          while ((sep = buffer.indexOf("\n\n")) !== -1) {
+            var raw = buffer.slice(0, sep);
+            buffer = buffer.slice(sep + 2);
+            var evt = parseSseBlock(raw);
+            if (!evt) { continue; }
+            if (evt.event === "delta") {
+              bubble.textContent += (evt.data && evt.data.text) || "";
+              scrollDown();
+            } else if (evt.event === "done") {
+              doneData = evt.data;
+            } else if (evt.event === "error") {
+              errorText = (evt.data && evt.data.detail) || "خطا در پاسخ‌گویی.";
+            }
+          }
+        }
+        if (doneData) {
+          saveVisitorToken(doneData.visitor_token);
+          bubble.textContent = doneData.message;
+          if (doneData.products && doneData.products.length) { addProducts(bubble, doneData.products); }
+        } else if (errorText) {
+          bubble.textContent = bubble.textContent ? bubble.textContent + "\n" + errorText : errorText;
+        } else if (!bubble.textContent) {
+          bubble.textContent = "خطا در ارسال پیام. لطفاً دوباره تلاش کنید.";
+        }
+        return;
+      }
+      // Fallback for browsers without streaming fetch bodies.
+      var fallbackResponse = await fetch(api + "/message", {
         method: "POST",
         credentials: "same-origin",
         headers: visitorHeaders(),
         body: JSON.stringify({ message: text })
       });
-      var data = await response.json();
+      var data = await fallbackResponse.json();
       hideTyping();
-      if (!response.ok) {
+      if (!fallbackResponse.ok) {
         addRow("bot", messageToText(data && data.detail, "خطا در ارسال پیام. لطفاً دوباره تلاش کنید."));
-        if (response.status === 409) { setTimeout(loadSession, 800); }
+        if (fallbackResponse.status === 409) { setTimeout(loadSession, 800); }
         return;
       }
       saveVisitorToken(data.visitor_token);
-      var bubble = addRow("bot", data.message);
+      bubble = addRow("bot", data.message);
       if (data.products && data.products.length) { addProducts(bubble, data.products); }
     } catch (e) {
       hideTyping();
-      addRow("bot", "ارتباط با سرور برقرار نشد. لطفاً دوباره تلاش کنید.");
+      if (bubble && !bubble.textContent) {
+        bubble.textContent = "ارتباط با سرور برقرار نشد. لطفاً دوباره تلاش کنید.";
+      } else {
+        addRow("bot", "ارتباط با سرور برقرار نشد. لطفاً دوباره تلاش کنید.");
+      }
     } finally {
       setBusy(false);
     }

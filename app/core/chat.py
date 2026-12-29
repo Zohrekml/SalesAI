@@ -1,5 +1,7 @@
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from typing import Callable
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -8,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.ai.llm import complete
 from app.ai.pricing import toman_cost
 from app.ai.prompts import build_welcome_prompt
+from app.ai.streaming import capture_deltas
 from app.ai.usage import UsageMeter, meter
 from app.core.catalog import list_categories
 from app.core.quota import Admission
@@ -298,6 +301,7 @@ class ChatService:
         user_text: str,
         *,
         skip_rate: bool = False,
+        on_delta: Callable[[str], None] | None = None,
     ) -> TurnResult:
         identity = (
             session.get(ChannelIdentity, conversation.channel_identity_id)
@@ -318,9 +322,11 @@ class ChatService:
         reservation = Admission.reserve_turn(
             session, shop, conversation.id, channel, skip_rate=skip_rate
         )
+        stream_ctx = capture_deltas(on_delta) if on_delta is not None else nullcontext()
         try:
             with meter() as usage:
-                reply = run_turn(session, conversation, shop, user_text)
+                with stream_ctx:
+                    reply = run_turn(session, conversation, shop, user_text)
         except Exception:
             Admission.release_turn(session, reservation)
             raise

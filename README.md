@@ -11,12 +11,14 @@ Shop owners self-register and manage their catalog, FAQs, bot personality, and w
 
 - **Channel-neutral chat core** (`app/core/chat.py`) — resolves visitor identities (`EndUser` + per-shop `ChannelIdentity`), opens conversations, runs turns through the orchestrator, and enforces plan quotas (`app/core/quota.py`, `app/core/plans.py`) with token accounting (`app/ai/usage.py`).
 - **Telegram bot** (`python-telegram-bot`) — entry point for Telegram customers (`app/bot/`).
-- **Website widget** — `GET /embed/{shop_slug}` (embeddable chat page), `/widget.js` (loader snippet), and `/api/widget/{shop_slug}/session` + `/api/widget/{shop_slug}/message`. The embed page is denied from being framed until the owner adds allowed origins (`ShopChannel.allowed_origins`, CSP `frame-ancestors`). Visitor identity is a signed, shop-bound token returned by `/session` and sent back in `X-Visitor-Token` (cookie fallback), so embedded chat keeps working even where third-party cookies are blocked.
+- **Website widget** — `GET /embed/{shop_slug}` (embeddable chat page), `/widget.js` (loader snippet), and `/api/widget/{shop_slug}/session` + `/api/widget/{shop_slug}/message` (and the SSE `/api/widget/{shop_slug}/stream` used by widget.html for progressive replies). The embed page is denied from being framed until the owner adds allowed origins (`ShopChannel.allowed_origins`, CSP `frame-ancestors`). Visitor identity is a signed, shop-bound token returned by `/session` and sent back in `X-Visitor-Token` (cookie fallback), so embedded chat keeps working even where third-party cookies are blocked.
 - **FastAPI backend** (`app/main.py`, `app/api/`) — admin auth, shop/product/FAQ CRUD, Excel import, image uploads, web-channel config (`/api/shop/channels/web`), usage reporting (`/api/usage`), and purchase-click redirects (`/r/{event_id}` for Telegram links, `/r/p/{product_id}` for widget product cards; widget clicks are only recorded with a signed checkout token).
 - **LangGraph orchestrator** (`app/orchestrator/`) — classifies intent each turn and fans out into parallel retrieval branches (vector search, SQL filters, shop-info lookup) before generating a reply. See `langgraph.json` / `scripts/visualize_graph.py`.
 - **Postgres + pgvector** — durable storage: shops, products, FAQs, end users, channel identities, shop channels, conversations, messages, events, and usage records.
 - **Redis** — per-minute, per-shop rate limit and admission counters; short-lived cache for per-shop prompt config (`ShopConfigCache`) and per-conversation agent state (`RedisStateStore`, keyed `state:{shop_id}:{conversation_id}`). Redis failures fail open for quota/state so a cache outage cannot take chat down; Postgres remains the source of truth.
 - **LLM resilience & cost control** (`app/ai/llm.py`, `app/ai/breaker.py`, `app/ai/pricing.py`) — each completion walks a provider chain (primary → optional fallback via `LLM_FALLBACK_BASE_URL`), with per-request timeout, `LLM_MAX_TOKENS` reply ceiling, and a shared half-open circuit breaker (auth/quota/rate-limit/timeout/5xx trip it; bad-request 4xx do not). Every turn's tokens (chat + estimated embeddings) are converted to Toman and stored on `usage_records.cost_toman`; a conversation is rolled into a fresh one on the same identity/mode/product after `MAX_TURNS_PER_CONVERSATION` turns or `MAX_COST_PER_CONVERSATION_TOMAN`.
+- **Streaming answers (SSE)** — `app/ai/streaming.py` installs a context-local delta sink for the duration of a turn; the generation nodes' `complete()` calls then stream tokens through the same failover/timeout/breaker chain and push each delta to the sink, while internal calls (intent classification, conversation summarization) pass `allow_stream=False` so their raw output is never shown. `POST /api/widget/{shop_slug}/stream` and `POST /api/playground/stream` emit `event: delta` chunks followed by one `event: done` (same payload as `/message`) or `event: error`. Failover only happens before the first token (switching mid-stream would duplicate text); when a provider does not report usage on a stream, token usage is estimated so metering still works. The widget UI and the admin playground render replies progressively; the non-streaming `/message` endpoints remain available (and are used by the Telegram bot).
+- **Long-conversation memory** — the orchestrator keeps a running summary in `Conversation.state`/Redis. Once more than `SUMMARY_TRIGGER_MESSAGES` messages are not yet summarized, all but the newest `SUMMARY_KEEP_RECENT` are folded into the summary with one LLM call (`allow_stream=False`, metered like any other call); the summary is injected as a leading system message on later turns. Failed summarization keeps the previous summary and never fails the customer's turn.
 - **Admin panel** (`admin-panel/`, Next.js) — dashboard with usage/quota/cost card, products, FAQs, business info/personality, Excel bulk upload, "ویجت سایت" settings tab, an **آزمایشگاه (Playground)** page for owners to message their own assistant and inspect the extracted state/filters/products/cost of each turn (excluded from customer reports, still counted against quota), and conversation reports (Telegram + website visitors).
 - **Arvan S3-compatible storage** — product/shop image uploads (`app/core/storage.py`).
 
@@ -35,7 +37,7 @@ app/
 alembic/         # database migrations (0001–0011)
 admin-panel/     # Next.js dashboard for shop owners
 scripts/         # run_bot.py, create_shop.py, visualize_graph.py
-tests/           # unit tests + integration tests (Postgres/Redis)
+tests/           # unit tests + integration tests (Postgres/Redis) + evals/ (Persian quality eval harness)
 ```
 
 ## Prerequisites
@@ -118,7 +120,7 @@ Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only cus
 
 - New shops start on `free`; changing a plan is done in the database for now: `UPDATE shops SET plan = 'pro' WHERE slug = 'my-shop';`
 - `GET /api/usage` returns the shop's plan, month totals (turns + prompt/completion tokens + `cost_toman`), today's turns, remaining turns, per-channel turn counts, and a 14-day series; the admin dashboard shows it in the «مصرف و سهمیه» card.
-- **Playground:** `/api/playground/session`, `/api/playground/message` and `/api/playground/reset` (behind shop auth) let an owner chat with their own assistant from the «آزمایشگاه» page. Playground turns skip the per-minute rate limit (still billed against the shop's daily/monthly quota and cost) and are hidden from customer conversations/reports. Each turn response includes the persisted state (`mode`, `stage`, `intent`, `explore_filters`, `last_suggested_product_ids`), suggested products, tokens and Toman cost.
+- **Playground:** `/api/playground/session`, `/api/playground/message`, `/api/playground/stream` (SSE) and `/api/playground/reset` (behind shop auth) let an owner chat with their own assistant from the «آزمایشگاه» page. Playground turns skip the per-minute rate limit (still billed against the shop's daily/monthly quota and cost) and are hidden from customer conversations/reports. Each turn response includes the persisted state (`mode`, `stage`, `intent`, `explore_filters`, `last_suggested_product_ids`), suggested products, tokens and Toman cost.
 - **Telegram bot commands:** `/start <shop_slug>[__<product_slug>]`, `/newchat` (fresh conversation), `/history` (pick an earlier conversation to resume via inline buttons), `/usage` (plan, today/month usage and model cost). Resuming sets `ChannelIdentity.active_conversation_id`, which the widget/session and Telegram lookups follow.
 - Quota and rate-limit windows use UTC (the DB engine pins the session timezone to UTC).
 
@@ -140,6 +142,7 @@ Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only cus
 | `BREAKER_FAILURE_THRESHOLD` / `BREAKER_RESET_SECONDS` | Circuit breaker: consecutive provider faults before opening (default `3`) and the open window before a half-open trial (default `30`s) |
 | `USD_TOMAN_RATE` / `LLM_INPUT_PRICE_USD_PER_MTOK` / `LLM_OUTPUT_PRICE_USD_PER_MTOK` / `LLM_FALLBACK_*_PRICE_USD_PER_MTOK` / `EMBEDDING_PRICE_USD_PER_MTOK` | Price table used to convert each turn's tokens (chat + estimated embeddings) to Toman; set the fallback prices when a fallback provider is enabled |
 | `MAX_TURNS_PER_CONVERSATION` / `MAX_COST_PER_CONVERSATION_TOMAN` | Roll the customer into a fresh conversation (same identity/mode/product) once the current one reaches this many turns (default `20`) or this much recorded model cost (default `3000` Toman) |
+| `SUMMARY_TRIGGER_MESSAGES` / `SUMMARY_KEEP_RECENT` / `SUMMARY_MAX_TOKENS` | Conversation summarization: when more than this many messages are unsummarized (default `20`), fold all but the newest `SUMMARY_KEEP_RECENT` (default `6`) into the running summary; the summary call is capped at `SUMMARY_MAX_TOKENS` (default `300`) |
 | `ARVAN_*` | Arvan Cloud S3-compatible storage for image uploads |
 | `LANGSMITH_API_KEY` | Optional, for LangSmith tracing of the orchestrator |
 
@@ -161,6 +164,22 @@ $env:TEST_DATABASE_URL = "postgresql+psycopg://postgres:postgres@localhost:5432/
 ```
 
 (The suite always uses Redis DB 15 for isolation.) CI (`.github/workflows/ci.yml`) runs unit tests, the Postgres+Redis integration tests, and admin panel typecheck/lint/build.
+
+### Evaluation harness (answer/retrieval quality)
+
+`tests/evals/` complements the tests above by measuring quality on Persian cases (see `tests/evals/README.md`):
+
+```powershell
+# Offline deterministic evals (free, no network/DB): price/category extraction + intent parsing
+.venv\Scripts\python.exe tests\evals\run_evals.py
+
+# Live evals (costs real LLM/embedding calls; dedicated database required)
+$env:RUN_EVALS = "1"
+$env:EVAL_DATABASE_URL = "postgresql+psycopg://postgres:postgres@localhost:5432/sales_assistant_eval_test"
+.venv\Scripts\python.exe tests\evals\run_evals.py --live
+```
+
+The live tier builds a small `eval-shop` fixture (12 products, 2 FAQs), runs 9 retrieval queries (hit@1/hit@3/MRR) and 6 real multi-turn reply scenarios graded by deterministic checks plus an LLM judge. Reports go to `reports/evals/` (gitignored). The offline suite also runs inside the normal unit test suite; the live tier never runs in CI.
 
 ## Trying it out
 1. Open the links printed by the seed script (or your own shop's link) with your bot's username on Telegram.

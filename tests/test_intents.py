@@ -7,7 +7,7 @@ from _env import setup_test_env  # noqa: E402
 
 setup_test_env()
 
-from app.orchestrator.intents import extract_price_filter  # noqa: E402
+from app.orchestrator.intents import extract_category_filter, extract_price_filter  # noqa: E402
 
 
 class ExtractPriceFilterTest(unittest.TestCase):
@@ -58,6 +58,15 @@ class ExtractPriceFilterTest(unittest.TestCase):
     def test_size_range_is_not_a_price(self) -> None:
         self.assert_price("سایز ۴۲ تا ۴۴", None)
         self.assert_price("سایز ۴۲ تا ۴۴ قیمت ۵۰۰ هزار", 500_000)
+
+    def test_category_matches_despite_zwnj_or_spacing(self) -> None:
+        self.assertEqual(
+            extract_category_filter("یه لپ تاپ سبک می‌خوام", ["لپ‌تاپ", "موبایل"]), "لپ‌تاپ"
+        )
+        self.assertEqual(
+            extract_category_filter("لپ‌تاپ گیمینگ", ["لپ تاپ", "موبایل"]), "لپ تاپ"
+        )
+        self.assertIsNone(extract_category_filter("چی دارید؟", ["لپ‌تاپ", "موبایل"]))
 
 
 if __name__ == "__main__":

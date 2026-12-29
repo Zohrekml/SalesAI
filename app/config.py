@@ -51,6 +51,13 @@ class Settings(BaseSettings):
     max_turns_per_conversation: int = 20
     max_cost_per_conversation_toman: float = 3000.0
 
+    # Conversation memory: once more than `summary_trigger_messages` messages are not yet
+    # covered by the running summary, all but the newest `summary_keep_recent` are folded into
+    # the summary with one LLM call, keeping long conversations coherent and bounded.
+    summary_trigger_messages: int = 20
+    summary_keep_recent: int = 6
+    summary_max_tokens: int = 300
+
     @field_validator("jwt_secret_key")
     @classmethod
     def jwt_secret_must_be_strong(cls, value: str) -> str:

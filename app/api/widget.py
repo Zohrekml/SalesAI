@@ -2,11 +2,12 @@ import logging
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.streaming import stream_chat_events
 from app.config import settings
 from app.core.chat import DEFAULT_WELCOME, ChatService
 from app.core.checkout import sign_checkout
@@ -18,10 +19,11 @@ from app.core.visitor import (
     sign_visitor_id,
     verify_visitor_id,
 )
-from app.db.base import get_session
+from app.db.base import SessionLocal, get_session
 from app.db.models import (
     ChannelIdentity,
     ChannelType,
+    Conversation,
     Message,
     MessageRole,
     Product,
@@ -274,4 +276,90 @@ def send_message(
         stage=turn.stage,
         products=_product_cards(db, shop.id, turn.suggested_product_ids, turn.conversation_id),
         visitor_token=visitor_token,
+    )
+
+
+@router.post("/{shop_slug}/stream")
+def stream_message(
+    shop_slug: str,
+    payload: MessageIn,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_session),
+):
+    """SSE variant of /message: `delta` events for answer tokens, then `done` with the same
+    payload as /message (products, conversation_id, usage, visitor_token) or `error`.
+    Validation errors that can be detected before any model call still return JSON errors."""
+    shop = _get_shop(db, shop_slug)
+    text = payload.message.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="پیام خالی است")
+
+    identity, visitor_token = _resolve_visitor(request, response, shop, db)
+    conversation = ChatService.current_conversation(db, identity)
+    if conversation is None:
+        return _error_with_cookie(
+            response, 409, "نشست منقضی شده است؛ لطفاً صفحه را دوباره باز کنید."
+        )
+
+    key = (shop.id, identity.id)
+    now = time.monotonic()
+    cooldown = settings.message_cooldown_seconds
+    if now - _last_turn_at.get(key, 0.0) < cooldown:
+        return _error_with_cookie(response, 429, "لطفاً کمی آرام‌تر پیام بفرستید.")
+    if len(_last_turn_at) > _COOLDOWN_PRUNE_THRESHOLD:
+        cutoff = now - _COOLDOWN_STALE_SECONDS
+        for stale_key in [k for k, ts in _last_turn_at.items() if ts < cutoff]:
+            _last_turn_at.pop(stale_key, None)
+    _last_turn_at[key] = now
+
+    shop_id = shop.id
+    conversation_id = conversation.id
+
+    def producer(on_delta):
+        worker_db = SessionLocal()
+        try:
+            worker_shop = worker_db.get(Shop, shop_id)
+            worker_conversation = worker_db.get(Conversation, conversation_id)
+            if worker_shop is None or worker_conversation is None:
+                raise RuntimeError("shop or conversation disappeared before streaming")
+            try:
+                turn = ChatService.send(
+                    worker_db, worker_conversation, worker_shop, text, on_delta=on_delta
+                )
+            except Exception:
+                _last_turn_at.pop(key, None)
+                raise
+            cards = _product_cards(
+                worker_db, shop_id, turn.suggested_product_ids, turn.conversation_id
+            )
+            return {
+                "conversation_id": turn.conversation_id,
+                "message": turn.text,
+                "mode": turn.mode,
+                "stage": turn.stage,
+                "products": [card.model_dump() for card in cards],
+                "visitor_token": visitor_token,
+                "usage": {
+                    "prompt_tokens": turn.prompt_tokens,
+                    "completion_tokens": turn.completion_tokens,
+                    "embedding_tokens": turn.embedding_tokens,
+                    "cost_toman": round(turn.cost_toman, 2),
+                },
+            }
+        finally:
+            worker_db.close()
+
+    headers = {
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    }
+    cookie_header = response.headers.get("set-cookie")
+    if cookie_header:
+        headers["Set-Cookie"] = cookie_header
+    return StreamingResponse(
+        stream_chat_events(producer, log_context=f"widget shop {shop_id}"),
+        media_type="text/event-stream",
+        headers=headers,
     )
