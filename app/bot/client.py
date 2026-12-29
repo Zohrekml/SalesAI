@@ -25,9 +25,10 @@ async def _post_init(application: Application) -> None:
 
 
 def build_application() -> Application:
-    application = (
-        Application.builder().token(settings.telegram_bot_token).post_init(_post_init).build()
-    )
+    builder = Application.builder().token(settings.telegram_bot_token).post_init(_post_init)
+    if settings.telegram_proxy:
+        builder = builder.proxy(settings.telegram_proxy)
+    application = builder.build()
     application.add_handler(CommandHandler("start", start_handler))
     application.add_handler(CommandHandler("newchat", newchat_handler))
     application.add_handler(CommandHandler("history", history_handler))
@@ -38,3 +39,8 @@ def build_application() -> Application:
         CallbackQueryHandler(catalog_callback_handler, pattern=r"^(cats$|cat\||more\||faq\|)")
     )
     return application
+
+
+def run_bot() -> None:
+    application = build_application()
+    application.run_polling()

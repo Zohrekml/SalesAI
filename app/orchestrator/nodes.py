@@ -234,27 +234,63 @@ def vector_shop_info(state: SalesAgentState, config: RunnableConfig) -> dict:
     }
 
 
+# How many products the explore prompt may see, and the minimum number that justifies fetching
+# structured (SQL) extras when the semantic branch already found matches.
+EXPLORE_PRODUCT_LIMIT = 6
+EXPLORE_SQL_SUPPLEMENT_MIN = 3
+
+
 def fuse_results_explore(state: SalesAgentState, config: RunnableConfig) -> dict:
     session, shop, conversation = _ctx(config)
 
-    products_by_id: dict[int, dict] = {}
+    vector_products: dict[int, dict] = {}
+    vector_order: list[int] = []
+    sql_products: dict[int, dict] = {}
+    sql_order: list[int] = []
     for item in state.get("retrieved_context", []):
-        if item.get("type") in ("vector_products", "sql_products"):
+        item_type = item.get("type")
+        if item_type == "vector_products":
             for product in item["items"]:
-                products_by_id.setdefault(product["id"], product)
-    products = list(products_by_id.values())
+                if product["id"] not in vector_products:
+                    vector_products[product["id"]] = product
+                    vector_order.append(product["id"])
+        elif item_type == "sql_products":
+            for product in item["items"]:
+                if product["id"] not in sql_products:
+                    sql_products[product["id"]] = product
+                    sql_order.append(product["id"])
 
     # Hard constraints from explore_filters are authoritative: the vector branch runs in parallel
-    # with the SQL branch and can return products outside a budget/category stated this turn, so
-    # enforce the filters again on the merged result before ranking and building product cards.
+    # with the SQL branch and could return products outside a budget/category stated this turn.
     filters = state.get("explore_filters") or {}
     max_price = filters.get("max_price")
-    if max_price is not None:
-        products = [p for p in products if p["price"] <= float(max_price)]
     category = filters.get("category")
-    if category:
-        products = [p for p in products if p.get("category") == category]
 
+    def passes_filters(product: dict) -> bool:
+        if max_price is not None and product["price"] > float(max_price):
+            return False
+        if category and product.get("category") != category:
+            return False
+        return True
+
+    # The semantic branch is the focused, relevance-ordered result set; keep it as the primary
+    # context. The SQL branch returns every product matching the filters (cheapest first), and
+    # merging all of it flooded the prompt with unrelated cheap accessories, burying the products
+    # the customer actually asked about. SQL results are therefore only used to top up when the
+    # semantic branch found too little (no embeddings, narrow filters, ...).
+    selected = [vector_products[pid] for pid in vector_order if passes_filters(vector_products[pid])]
+    target = EXPLORE_SQL_SUPPLEMENT_MIN if selected else EXPLORE_PRODUCT_LIMIT
+    if len(selected) < target:
+        seen = {p["id"] for p in selected}
+        for pid in sql_order:
+            if len(selected) >= target or len(selected) >= EXPLORE_PRODUCT_LIMIT:
+                break
+            product = sql_products[pid]
+            if pid not in seen and passes_filters(product):
+                selected.append(product)
+                seen.add(pid)
+
+    products = selected[:EXPLORE_PRODUCT_LIMIT]
     if state.get("value_driver") == "low_price":
         products.sort(key=lambda p: p["price"])
 

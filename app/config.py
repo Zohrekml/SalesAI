@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     max_message_chars: int = 1500
     message_cooldown_seconds: float = 2.0
 
+    # Optional local proxy for reaching api.telegram.org (e.g. http://127.0.0.1:7890 for Clash or
+    # http://127.0.0.1:10809 for v2rayN's HTTP inbound). SOCKS5 URLs additionally need `httpx[socks]`.
+    telegram_proxy: str = ""
+
     # LLM resilience (app/ai/llm.py, app/ai/breaker.py): reply token ceiling, request timeout,
     # and an optional second OpenAI-compatible provider that takes over when the primary fails.
     llm_timeout_seconds: float = 20.0

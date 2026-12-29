@@ -130,6 +130,7 @@ Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only cus
 |---|---|
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | LLM + embeddings provider |
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather |
+| `TELEGRAM_PROXY` | Optional HTTP/SOCKS proxy for the bot when `api.telegram.org` is not directly reachable (e.g. `http://127.0.0.1:7890`); SOCKS5 URLs also need `pip install "httpx[socks]"` |
 | `DATABASE_URL` | Postgres connection string |
 | `REDIS_URL` | Redis connection string |
 | `PUBLIC_BASE_URL` | Public base URL of this API; used for embed links, widget checkout links, and tracked purchase links (`/r/{event_id}`). Must be `https://` in production so widget cookies are `Secure; SameSite=None` |

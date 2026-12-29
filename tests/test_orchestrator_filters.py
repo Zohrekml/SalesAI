@@ -167,10 +167,84 @@ class FuseExploreFiltersTest(unittest.TestCase):
 
         self.assertEqual(result["last_suggested_product_ids"], [2])
 
-    def test_without_filters_all_unique_products_are_kept(self) -> None:
-        result, _ = self._fuse({})
+    def test_without_filters_vector_matches_are_used_without_sql_flooding(self) -> None:
+        # Three semantic matches is enough: the SQL branch's extra products are not added.
+        result, session = self._fuse({})
 
-        self.assertEqual(sorted(result["last_suggested_product_ids"]), [1, 2, 3, 4])
+        self.assertEqual(sorted(result["last_suggested_product_ids"]), [1, 2, 4])
+        self.assertEqual(len(session.added), 3)
+
+    def test_relevant_vector_matches_are_not_buried_by_cheap_unrelated_sql_extras(self) -> None:
+        session = FakeSession()
+        headphones = [
+            {"id": 10, "title": "هدفون بیوا", "price": 600_000, "category": "سایر"},
+            {"id": 11, "title": "هدفون P47", "price": 750_000, "category": "سایر"},
+            {"id": 12, "title": "هدفون BS", "price": 850_000, "category": "سایر"},
+            {"id": 13, "title": "هدفون MAX", "price": 1_200_000, "category": "سایر"},
+            {"id": 14, "title": "ایرپاد بی‌سیم", "price": 1_250_000, "category": "سایر"},
+        ]
+        cheap_accessories = [
+            {"id": 20 + i, "title": f"متفرقه {i}", "price": 50_000 + i * 10_000, "category": "سایر"}
+            for i in range(10)
+        ]
+        state = {
+            "explore_filters": {"max_price": 5_000_000},
+            "value_driver": "low_price",
+            "retrieved_context": [
+                {"type": "sql_products", "items": cheap_accessories},
+                {"type": "vector_products", "items": headphones},
+            ],
+        }
+
+        result = nodes.fuse_results_explore(state, _config(session))
+
+        # Only the five relevant (semantic) headphone matches, cheapest first; the ten cheap
+        # unrelated accessories from the SQL branch must not enter the context.
+        self.assertEqual(result["last_suggested_product_ids"], [10, 11, 12, 13, 14])
+
+    def test_sql_branch_fills_in_when_vector_search_found_nothing(self) -> None:
+        session = FakeSession()
+        sql_items = [
+            {"id": 20 + i, "title": f"محصول {i}", "price": 100_000 + i, "category": "سایر"}
+            for i in range(10)
+        ]
+        state = {
+            "explore_filters": {},
+            "value_driver": None,
+            "retrieved_context": [{"type": "sql_products", "items": sql_items}],
+        }
+
+        result = nodes.fuse_results_explore(state, _config(session))
+
+        self.assertEqual(
+            result["last_suggested_product_ids"],
+            [20, 21, 22, 23, 24, 25],  # capped at EXPLORE_PRODUCT_LIMIT (6)
+        )
+
+    def test_short_vector_list_is_topped_up_from_sql(self) -> None:
+        session = FakeSession()
+        state = {
+            "explore_filters": {},
+            "value_driver": None,
+            "retrieved_context": [
+                {
+                    "type": "vector_products",
+                    "items": [{"id": 10, "title": "هدفون", "price": 600_000, "category": "سایر"}],
+                },
+                {
+                    "type": "sql_products",
+                    "items": [
+                        {"id": 20, "title": "مکمل ۱", "price": 100_000, "category": "سایر"},
+                        {"id": 21, "title": "مکمل ۲", "price": 200_000, "category": "سایر"},
+                        {"id": 22, "title": "مکمل ۳", "price": 300_000, "category": "سایر"},
+                    ],
+                },
+            ],
+        }
+
+        result = nodes.fuse_results_explore(state, _config(session))
+
+        self.assertEqual(result["last_suggested_product_ids"], [10, 20, 21])
 
 
 if __name__ == "__main__":
