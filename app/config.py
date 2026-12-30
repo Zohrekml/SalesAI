@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     openai_api_key: str
     openai_base_url: str | None = None
     telegram_bot_token: str
+    # Optional @BotFather username (without @). When empty the app asks Telegram getMe once and
+    # caches the answer; setting it avoids any network call on the onboarding page.
+    telegram_bot_username: str = ""
     database_url: str
     redis_url: str = "redis://localhost:6379/0"
     public_base_url: str = "http://localhost:8000"

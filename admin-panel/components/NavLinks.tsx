@@ -3,10 +3,11 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { cn } from "@/lib/utils";
-import { FlaskConical, LayoutDashboard, Package, Settings, Sparkles } from "lucide-react";
+import { FlaskConical, LayoutDashboard, Package, Rocket, Settings, Sparkles } from "lucide-react";
 
 const LINKS = [
   { href: "/dashboard", label: "داشبورد", icon: LayoutDashboard },
+  { href: "/onboarding", label: "راه‌اندازی", icon: Rocket },
   { href: "/products", label: "محصولات", icon: Package },
   { href: "/playground", label: "آزمایشگاه", icon: FlaskConical },
   { href: "/settings", label: "تنظیمات بات", icon: Settings },

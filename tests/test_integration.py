@@ -1281,6 +1281,82 @@ class PlatformPublicTest(IntegrationTestCase):
             self.assertIsNotNone(session.scalar(select(Plan).where(Plan.key == "free")))
 
 
+class OnboardingFlowTest(IntegrationTestCase):
+    def _register(self, email: str) -> dict[str, str]:
+        res = self.client.post(
+            "/api/auth/register",
+            json={
+                "shop_name": "فروشگاه آنبوردینگ",
+                "email": email,
+                "password": "StrongPass123",
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.text)
+        return {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+    def test_new_shop_has_telegram_deep_link_and_onboarding_flag(self) -> None:
+        from app.bot.handlers import resolve_start_payload
+        from app.config import settings
+
+        headers = self._register("onboard@example.com")
+        me = self.client.get("/api/me", headers=headers)
+        self.assertEqual(me.status_code, 200, me.text)
+        shop_data = me.json()
+        self.assertIsNone(shop_data["onboarding_completed_at"])
+        self.assertNotIn("telegram_code", shop_data)
+
+        with patch.object(settings, "telegram_bot_username", "SalesBot"):
+            tg = self.client.get("/api/shop/channels/telegram", headers=headers)
+        self.assertEqual(tg.status_code, 200, tg.text)
+        data = tg.json()
+        self.assertEqual(data["bot_username"], "SalesBot")
+        self.assertRegex(data["telegram_code"], r"^[0-9a-f]{10}$")
+        self.assertEqual(
+            data["start_link"], f"https://t.me/SalesBot?start={data['telegram_code']}"
+        )
+
+        product_payload = {
+            "title": "محصول آنبوردینگ",
+            "price": 100000,
+            "purchase_url": "https://shop.example/p1",
+            "description": "توضیح",
+        }
+        with patch("app.api.products.embed_text", return_value=[0.0] * 1536):
+            created = self.client.post("/api/products", headers=headers, json=product_payload)
+        self.assertEqual(created.status_code, 201, created.text)
+        product_slug = created.json()["slug"]
+
+        with SessionLocal() as session:
+            by_code = resolve_start_payload(session, data["telegram_code"])
+            self.assertIsNotNone(by_code[0])
+            self.assertEqual(by_code[0].id, shop_data["id"])
+            self.assertIsNone(by_code[1])
+
+            by_slug = resolve_start_payload(session, shop_data["slug"])
+            self.assertIsNotNone(by_slug[0])
+            self.assertEqual(by_slug[0].id, shop_data["id"])
+
+            by_code_product = resolve_start_payload(
+                session, f"{data['telegram_code']}__{product_slug}"
+            )
+            self.assertIsNotNone(by_code_product[1])
+            self.assertEqual(by_code_product[1].slug, product_slug)
+
+    def test_complete_onboarding_is_idempotent(self) -> None:
+        headers = self._register("complete@example.com")
+        first = self.client.post("/api/shop/onboarding/complete", headers=headers)
+        self.assertEqual(first.status_code, 200, first.text)
+        completed_at = first.json()["onboarding_completed_at"]
+        self.assertIsNotNone(completed_at)
+
+        second = self.client.post("/api/shop/onboarding/complete", headers=headers)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(second.json()["onboarding_completed_at"], completed_at)
+
+        me = self.client.get("/api/me", headers=headers).json()
+        self.assertEqual(me["onboarding_completed_at"], completed_at)
+
+
 @requires_integration
 class MigrationTest(unittest.TestCase):
     def test_database_is_at_head(self) -> None:

@@ -13,6 +13,7 @@ export type Shop = {
   starter_messages: string[];
   specialties: string[];
   communication_rules: string;
+  onboarding_completed_at?: string | null;
 };
 
 export type Faq = { id: number; question: string; answer: string };

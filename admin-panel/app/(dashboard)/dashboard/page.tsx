@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { apiFetch } from "@/lib/api";
 import { getSessionToken } from "@/lib/session";
 import {
@@ -77,10 +78,15 @@ function QuotaBar({ label, value, limit }: { label: string; value: number; limit
 
 export default async function DashboardPage() {
   const token = await getSessionToken();
-  const [res, usageRes] = await Promise.all([
+  const [res, usageRes, meRes] = await Promise.all([
     apiFetch("/api/reports/summary", token),
     apiFetch("/api/usage", token),
+    apiFetch("/api/me", token),
   ]);
+  if (meRes.ok) {
+    const me = await meRes.json();
+    if (!me.onboarding_completed_at) redirect("/onboarding");
+  }
   const summary: Summary = res.ok
     ? await res.json()
     : { event_counts: {}, products: [], recent_conversations: [] };

@@ -82,17 +82,22 @@ def resolve_start_payload(session, payload: str | None) -> tuple[Shop | None, Pr
     if not payload:
         return None, None
 
-    if "__" in payload:
-        shop_slug, product_slug = payload.split("__", 1)
-        shop = session.scalar(select(Shop).where(Shop.slug == shop_slug))
-        if not shop:
-            return None, None
+    shop_key, product_slug = (payload.split("__", 1) if "__" in payload else (payload, None))
+
+    # Structured deep links (t.me/bot?start=<code>) carry the shop's short ASCII telegram_code,
+    # because Telegram rejects Persian/space characters in the start parameter; old links and
+    # manually typed "/start <slug>" payloads still resolve by shop slug.
+    shop = session.scalar(select(Shop).where(Shop.telegram_code == shop_key))
+    if shop is None:
+        shop = session.scalar(select(Shop).where(Shop.slug == shop_key))
+    if shop is None:
+        return None, None
+
+    if product_slug is not None:
         product = session.scalar(
             select(Product).where(Product.shop_id == shop.id, Product.slug == product_slug)
         )
         return shop, product
-
-    shop = session.scalar(select(Shop).where(Shop.slug == payload))
     return shop, None
 
 

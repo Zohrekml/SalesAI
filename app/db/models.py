@@ -69,6 +69,12 @@ class Shop(Base):
     specialties: Mapped[list[str]] = mapped_column(JSON, default=list)
     communication_rules: Mapped[str] = mapped_column(Text, default="")
     plan: Mapped[str] = mapped_column(String(32), default="free", server_default="free")
+    # Short ASCII code used in Telegram deep links (t.me/bot?start=<code>); Telegram only allows
+    # A-Z a-z 0-9 _ - in start parameters, while shop slugs can be Persian names.
+    telegram_code: Mapped[str | None] = mapped_column(
+        String(16), unique=True, nullable=True, index=True
+    )
+    onboarding_completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     products: Mapped[list["Product"]] = relationship(back_populates="shop")

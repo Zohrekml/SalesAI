@@ -20,6 +20,8 @@ Shop owners self-register and manage their catalog, FAQs, bot personality, and w
 - **Streaming answers (SSE)** — `app/ai/streaming.py` installs a context-local delta sink for the duration of a turn; the generation nodes' `complete()` calls then stream tokens through the same failover/timeout/breaker chain and push each delta to the sink, while internal calls (intent classification, conversation summarization) pass `allow_stream=False` so their raw output is never shown. `POST /api/widget/{shop_slug}/stream` and `POST /api/playground/stream` emit `event: delta` chunks followed by one `event: done` (same payload as `/message`) or `event: error`. Failover only happens before the first token (switching mid-stream would duplicate text); when a provider does not report usage on a stream, token usage is estimated so metering still works. The widget UI and the admin playground render replies progressively; the non-streaming `/message` endpoints remain available (and are used by the Telegram bot).
 - **Long-conversation memory** — the orchestrator keeps a running summary in `Conversation.state`/Redis. Once more than `SUMMARY_TRIGGER_MESSAGES` messages are not yet summarized, all but the newest `SUMMARY_KEEP_RECENT` are folded into the summary with one LLM call (`allow_stream=False`, metered like any other call); the summary is injected as a leading system message on later turns. Failed summarization keeps the previous summary and never fails the customer's turn.
 - **Admin panel** (`admin-panel/`, Next.js) — public landing page (`/`) and pricing/lead page (`/pricing`); the shop-owner dashboard (`/dashboard`) with usage/quota/cost card and subscription end date, products, FAQs, business info/personality, Excel bulk upload, "ویجت سایت" settings tab, an **آزمایشگاه (Playground)** page for owners to message their own assistant and inspect the extracted state/filters/products/cost of each turn (excluded from customer reports, still counted against quota), and conversation reports (Telegram + website visitors). `/platform` is a separate platform-admin panel (own login/cookie) for shops, plans, leads and manual subscription activation/cancellation.
+- **Onboarding wizard** (`/onboarding`, `components/onboarding/OnboardingWizard.tsx`) — after registering, a new shop is sent to a 4-step wizard: business info (name/description/categories/support → `PATCH /api/shop`), channels (Telegram deep link + website widget snippet), first products/FAQs (reuses the product/FAQ dialogs and respects plan caps), and a summary that completes onboarding (`POST /api/shop/onboarding/complete`). The dashboard redirects incomplete shops back to the wizard; owners can skip and finish later, and revisit the wizard from the sidebar. `shops.onboarding_completed_at` records completion.
+- **Telegram deep links** — because Telegram only allows `A-Z a-z 0-9 _ -` in `?start=` parameters, every shop gets a random 10-char hex `telegram_code` (generated at registration or lazily at `GET /api/shop/channels/telegram`) and the wizard shows `https://t.me/<bot_username>?start=<code>`. `resolve_start_payload` accepts either the code or the legacy slug (`code__product_slug` also works for sales links). The bot username comes from `TELEGRAM_BOT_USERNAME` when set, otherwise one `getMe` call cached in Redis.
 - **Plans, subscriptions & leads** (`app/api/public.py`, `app/api/platform.py`, `app/core/plans.py`) — sellable plans are stored in the `plans` table (monthly price, 3/12-month discounts, turns/rate limits, product/FAQ caps) and exposed publicly via `GET /api/public/plans`. Pricing-page requests are stored as leads (`POST /api/public/leads`, per-IP rate limited, optional Telegram notification) and followed up in the platform panel. A subscription copies every plan limit at activation time (`subscriptions`), so later plan edits don't change what a shop already bought; `effective_plan()` resolves the active subscription first, then falls back to free for shops that ever had a subscription (expired/cancelled), else the legacy `shops.plan` column. Product/FAQ creation and bulk uploads enforce the effective plan's `max_products`/`max_faqs` (`0` = unlimited).
 - **Arvan S3-compatible storage** — product/shop image uploads (`app/core/storage.py`).
 
@@ -35,7 +37,7 @@ app/
   orchestrator/  # LangGraph state machine (intent analysis, retrieval fan-out, reply generation)
   seed/          # sample shop/product/FAQ seed data
   static/        # widget.html and widget.js
-alembic/         # database migrations (0001–0012)
+alembic/         # database migrations (0001–0013)
 admin-panel/     # Next.js public site + shop-owner dashboard + platform-admin panel
 scripts/         # run_bot.py, create_shop.py, create_platform_admin.py, visualize_graph.py
 tests/           # unit tests + integration tests (Postgres/Redis) + evals/ (Persian quality eval harness)
@@ -62,7 +64,7 @@ copy .env.example .env          # fill in the values (see Environment variables)
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 docker-compose up -d            # starts Postgres (with pgvector) and Redis
-alembic upgrade head            # applies migrations 0001–0012
+alembic upgrade head            # applies migrations 0001–0013
 
 python -m app.seed.seed_data    # optional: sample shop + products, prints test links
 python scripts\create_platform_admin.py --username admin --password "YourStrongPass123"  # platform panel login
@@ -81,7 +83,7 @@ Need a shop without going through the seed script? Use:
 python scripts\create_shop.py --slug my-shop --name "My Shop" --email owner@example.com --password "Sample@12345"
 ```
 
-> Upgrading an existing database? Migrations `0008`–`0010` deduplicate product slugs, add channel identities and backfill existing Telegram conversations, and add usage records + shop plans (`free` by default). Migration `0011` adds `usage_records.cost_toman` / `embedding_tokens` and `channel_identities.active_conversation_id` (existing rows default to zero cost; no backfill needed). Migration `0012` adds `platform_admins`, `plans` (seeded with free/standard/pro), `subscriptions` and `leads`; existing shops keep working on their legacy `shops.plan` until they get a subscription. `alembic/env.py` reads the app settings, so `JWT_SECRET_KEY` must be set before running migrations. On deploy the Redis state key changes from `state:{shop}:{telegram_user_id}` to `state:{shop}:{conversation_id}`; old keys expire via their 24h TTL and the orchestrator rehydrates from `Conversation.state`.
+> Upgrading an existing database? Migrations `0008`–`0010` deduplicate product slugs, add channel identities and backfill existing Telegram conversations, and add usage records + shop plans (`free` by default). Migration `0011` adds `usage_records.cost_toman` / `embedding_tokens` and `channel_identities.active_conversation_id` (existing rows default to zero cost; no backfill needed). Migration `0012` adds `platform_admins`, `plans` (seeded with free/standard/pro), `subscriptions` and `leads`; existing shops keep working on their legacy `shops.plan` until they get a subscription. Migration `0013` adds `shops.telegram_code` (unique ASCII deep-link code; existing shops get one backfilled) and `shops.onboarding_completed_at` (existing shops are backfilled as already onboarded so they are not forced through the wizard; newly registered shops start incomplete). `alembic/env.py` reads the app settings, so `JWT_SECRET_KEY` must be set before running migrations. On deploy the Redis state key changes from `state:{shop}:{telegram_user_id}` to `state:{shop}:{conversation_id}`; old keys expire via their 24h TTL and the orchestrator rehydrates from `Conversation.state`.
 
 ### 2. Admin panel
 
@@ -92,7 +94,7 @@ copy .env.local.example .env.local   # set BACKEND_URL to your FastAPI URL (defa
 npm run dev
 ```
 
-Open `http://localhost:3000` for the public landing page, `http://localhost:3000/pricing` for plans and the purchase/consultation request form, and `http://localhost:3000/register` to create a shop (or log in with one created above). The owner panel lives at `/dashboard` and manages products/FAQs/settings — including the **ویجت سایت** tab for the website widget. The platform-admin panel is at `http://localhost:3000/platform/login` (create an account with `scripts\create_platform_admin.py`); it is served by the same Next.js app and proxies `/api/platform/*` with a separate httpOnly `platform_session` cookie (12h), so shop tokens and platform tokens are not interchangeable.
+Open `http://localhost:3000` for the public landing page, `http://localhost:3000/pricing` for plans and the purchase/consultation request form, and `http://localhost:3000/register` to create a shop (or log in with one created above). After registration the owner is taken to the `/onboarding` wizard (business info → Telegram link & widget snippet → first products/FAQs → finish). The owner panel lives at `/dashboard` and manages products/FAQs/settings — including the **ویجت سایت** tab for the website widget. The platform-admin panel is at `http://localhost:3000/platform/login` (create an account with `scripts\create_platform_admin.py`); it is served by the same Next.js app and proxies `/api/platform/*` with a separate httpOnly `platform_session` cookie (12h), so shop tokens and platform tokens are not interchangeable.
 
 ### 3. Inspect the orchestrator graph (optional)
 
@@ -133,6 +135,7 @@ Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only cus
 |---|---|
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | LLM + embeddings provider |
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather |
+| `TELEGRAM_BOT_USERNAME` | Optional @BotFather username without `@` (e.g. `SalesiAssistantBot`), used to build Telegram deep links (`https://t.me/<username>?start=<telegram_code>`) on the onboarding page without a network call. When empty, the API calls Telegram `getMe` once (via `TELEGRAM_PROXY` if set) and caches the username in Redis for an hour |
 | `TELEGRAM_PROXY` | Optional HTTP/SOCKS proxy for the bot when `api.telegram.org` is not directly reachable (e.g. `http://127.0.0.1:7890`); SOCKS5 URLs also need `pip install "httpx[socks]"` |
 | `PLATFORM_ADMIN_TELEGRAM_CHAT_ID` | Optional Telegram chat id notified whenever a new lead is submitted from the pricing page (uses the same bot token/proxy; leave empty to disable) |
 | `DATABASE_URL` | Postgres connection string |

@@ -1,3 +1,8 @@
+import logging
+from datetime import datetime, timezone
+from urllib.parse import quote
+
+import httpx
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import select
@@ -7,13 +12,21 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_current_shop
 from app.config import settings
 from app.core.origins import normalize_origin
+from app.core.redis_client import get_redis_client
 from app.core.shop_cache import ShopConfigCache
+from app.core.shop_codes import generate_telegram_code
 from app.db.base import get_session
 from app.db.models import ChannelType, Shop, ShopChannel
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["shop"])
 
 MAX_ALLOWED_ORIGINS = 20
+
+TELEGRAM_USERNAME_CACHE_KEY = "telegram:bot_username"
+TELEGRAM_USERNAME_TTL_SECONDS = 3600
+TELEGRAM_USERNAME_NEGATIVE_TTL_SECONDS = 120
 
 
 class ShopOut(BaseModel):
@@ -33,6 +46,7 @@ class ShopOut(BaseModel):
     starter_messages: list[str]
     specialties: list[str]
     communication_rules: str
+    onboarding_completed_at: datetime | None = None
 
 
 class ShopUpdate(BaseModel):
@@ -148,3 +162,85 @@ def update_web_channel(
         allowed_origins=list(channel.allowed_origins or []),
         public_base_url=settings.public_base_url,
     )
+
+
+class TelegramChannelOut(BaseModel):
+    bot_username: str | None
+    telegram_code: str
+    start_link: str | None
+    shop_slug: str
+
+
+def _resolve_bot_username() -> str | None:
+    """Bot username for deep links. Prefers the TELEGRAM_BOT_USERNAME setting; otherwise asks
+    Telegram getMe (through TELEGRAM_PROXY when set) and caches the answer in Redis so the
+    onboarding page never waits on Telegram more than once."""
+    configured = settings.telegram_bot_username.strip().lstrip("@")
+    if configured:
+        return configured
+
+    try:
+        cached = get_redis_client().get(TELEGRAM_USERNAME_CACHE_KEY)
+        if cached is not None:
+            return cached or None
+    except Exception:
+        logger.debug("telegram username cache unavailable", exc_info=True)
+
+    username: str | None = None
+    token = (settings.telegram_bot_token or "").strip()
+    if token:
+        try:
+            response = httpx.get(
+                f"https://api.telegram.org/bot{token}/getMe",
+                proxy=settings.telegram_proxy or None,
+                timeout=2.5,
+            )
+            data = response.json()
+            if data.get("ok") and data.get("result", {}).get("username"):
+                username = str(data["result"]["username"]).lstrip("@")
+        except Exception:
+            logger.warning("could not resolve the Telegram bot username via getMe", exc_info=True)
+
+    try:
+        get_redis_client().setex(
+            TELEGRAM_USERNAME_CACHE_KEY,
+            TELEGRAM_USERNAME_TTL_SECONDS if username else TELEGRAM_USERNAME_NEGATIVE_TTL_SECONDS,
+            username or "",
+        )
+    except Exception:
+        logger.debug("telegram username cache write failed", exc_info=True)
+    return username
+
+
+@router.get("/shop/channels/telegram", response_model=TelegramChannelOut)
+def get_telegram_channel(
+    shop: Shop = Depends(get_current_shop), db: Session = Depends(get_session)
+):
+    if not shop.telegram_code:
+        shop.telegram_code = generate_telegram_code(db)
+        db.add(shop)
+        db.commit()
+        db.refresh(shop)
+
+    username = _resolve_bot_username()
+    start_link = (
+        f"https://t.me/{username}?start={quote(shop.telegram_code)}" if username else None
+    )
+    return TelegramChannelOut(
+        bot_username=username,
+        telegram_code=shop.telegram_code,
+        start_link=start_link,
+        shop_slug=shop.slug,
+    )
+
+
+@router.post("/shop/onboarding/complete", response_model=ShopOut)
+def complete_onboarding(
+    shop: Shop = Depends(get_current_shop), db: Session = Depends(get_session)
+):
+    if shop.onboarding_completed_at is None:
+        shop.onboarding_completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.add(shop)
+        db.commit()
+        db.refresh(shop)
+    return shop

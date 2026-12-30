@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import create_access_token, hash_password, verify_password
+from app.core.shop_codes import generate_telegram_code
 from app.db.base import get_session
 from app.db.models import Shop
 
@@ -72,6 +73,7 @@ def register(payload: RegisterRequest, db: Session = Depends(get_session)):
         name=payload.shop_name,
         owner_email=payload.email,
         hashed_password=hash_password(payload.password),
+        telegram_code=generate_telegram_code(db),
     )
     db.add(shop)
     db.commit()
