@@ -15,6 +15,13 @@ from app.core.origins import normalize_origin
 from app.core.redis_client import get_redis_client
 from app.core.shop_cache import ShopConfigCache
 from app.core.shop_codes import generate_telegram_code
+from app.core.widget_settings import (
+    DEFAULT_WIDGET_COLOR,
+    DEFAULT_WIDGET_POSITION,
+    WIDGET_POSITIONS,
+    normalize_widget_color,
+    widget_settings_from_config,
+)
 from app.db.base import get_session
 from app.db.models import ChannelType, Shop, ShopChannel
 
@@ -87,11 +94,15 @@ class WebChannelOut(BaseModel):
     is_active: bool
     allowed_origins: list[str]
     public_base_url: str
+    widget_color: str = DEFAULT_WIDGET_COLOR
+    widget_position: str = DEFAULT_WIDGET_POSITION
 
 
 class WebChannelUpdate(BaseModel):
     is_active: bool = True
     allowed_origins: list[str] = []
+    widget_color: str | None = None
+    widget_position: str | None = None
 
     @field_validator("allowed_origins")
     @classmethod
@@ -107,6 +118,25 @@ class WebChannelUpdate(BaseModel):
                 normalized.append(origin)
         return normalized
 
+    @field_validator("widget_color")
+    @classmethod
+    def valid_widget_color(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = normalize_widget_color(value)
+        if normalized is None:
+            raise ValueError("رنگ ویجت باید کد رنگ شش‌رقمی مثل #C05A2E باشد")
+        return normalized
+
+    @field_validator("widget_position")
+    @classmethod
+    def valid_widget_position(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if value not in WIDGET_POSITIONS:
+            raise ValueError("موقعیت ویجت باید left یا right باشد")
+        return value
+
 
 def _web_channel(db: Session, shop_id: int) -> ShopChannel | None:
     return db.scalar(
@@ -116,18 +146,40 @@ def _web_channel(db: Session, shop_id: int) -> ShopChannel | None:
     )
 
 
-@router.get("/shop/channels/web", response_model=WebChannelOut)
-def get_web_channel(shop: Shop = Depends(get_current_shop), db: Session = Depends(get_session)):
-    channel = _web_channel(db, shop.id)
+def _web_channel_out(channel: ShopChannel | None) -> WebChannelOut:
     if channel is None:
         return WebChannelOut(
-            is_active=True, allowed_origins=[], public_base_url=settings.public_base_url
+            is_active=True,
+            allowed_origins=[],
+            public_base_url=settings.public_base_url,
+            widget_color=DEFAULT_WIDGET_COLOR,
+            widget_position=DEFAULT_WIDGET_POSITION,
         )
+    color, position = widget_settings_from_config(channel.config)
     return WebChannelOut(
         is_active=channel.is_active,
         allowed_origins=list(channel.allowed_origins or []),
         public_base_url=settings.public_base_url,
+        widget_color=color,
+        widget_position=position,
     )
+
+
+def _apply_web_channel_update(channel: ShopChannel, payload: WebChannelUpdate) -> None:
+    channel.is_active = payload.is_active
+    channel.allowed_origins = payload.allowed_origins
+    if payload.widget_color is not None or payload.widget_position is not None:
+        config = dict(channel.config or {})
+        if payload.widget_color is not None:
+            config["widget_color"] = payload.widget_color
+        if payload.widget_position is not None:
+            config["widget_position"] = payload.widget_position
+        channel.config = config
+
+
+@router.get("/shop/channels/web", response_model=WebChannelOut)
+def get_web_channel(shop: Shop = Depends(get_current_shop), db: Session = Depends(get_session)):
+    return _web_channel_out(_web_channel(db, shop.id))
 
 
 @router.put("/shop/channels/web", response_model=WebChannelOut)
@@ -142,8 +194,7 @@ def update_web_channel(
             shop_id=shop.id, channel=ChannelType.web, allowed_origins=[], config={}
         )
         db.add(channel)
-    channel.is_active = payload.is_active
-    channel.allowed_origins = payload.allowed_origins
+    _apply_web_channel_update(channel, payload)
     try:
         db.commit()
     except IntegrityError:
@@ -153,15 +204,10 @@ def update_web_channel(
         channel = _web_channel(db, shop.id)
         if channel is None:
             raise
-        channel.is_active = payload.is_active
-        channel.allowed_origins = payload.allowed_origins
+        _apply_web_channel_update(channel, payload)
         db.commit()
     db.refresh(channel)
-    return WebChannelOut(
-        is_active=channel.is_active,
-        allowed_origins=list(channel.allowed_origins or []),
-        public_base_url=settings.public_base_url,
-    )
+    return _web_channel_out(channel)
 
 
 class TelegramChannelOut(BaseModel):

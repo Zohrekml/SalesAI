@@ -12,6 +12,12 @@ from app.config import settings
 from app.core.chat import DEFAULT_WELCOME, ChatService
 from app.core.checkout import sign_checkout
 from app.core.quota import QuotaExceeded
+from app.core.widget_settings import (
+    DEFAULT_WIDGET_COLOR,
+    DEFAULT_WIDGET_POSITION,
+    starter_messages_for_widget,
+    widget_settings_from_config,
+)
 from app.core.visitor import (
     COOKIE_MAX_AGE,
     cookie_name,
@@ -63,6 +69,18 @@ class SessionOut(BaseModel):
     stage: str
     visitor_token: str
     max_message_chars: int
+    widget_color: str = DEFAULT_WIDGET_COLOR
+    starter_messages: list[str] = []
+
+
+class WidgetConfigOut(BaseModel):
+    """Public appearance config fetched by widget.js on the host website (launcher color and
+    position) before the iframe is opened."""
+
+    shop_name: str
+    logo_url: str | None
+    widget_color: str = DEFAULT_WIDGET_COLOR
+    widget_position: str = DEFAULT_WIDGET_POSITION
 
 
 class MessageIn(BaseModel):
@@ -91,6 +109,19 @@ def _get_shop(db: Session, slug: str) -> Shop:
     if channel is not None and not channel.is_active:
         raise HTTPException(status_code=403, detail="ویجت این فروشگاه غیرفعال است")
     return shop
+
+
+def _web_channel(db: Session, shop_id: int) -> ShopChannel | None:
+    return db.scalar(
+        select(ShopChannel).where(
+            ShopChannel.shop_id == shop_id, ShopChannel.channel == ChannelType.web
+        )
+    )
+
+
+def _widget_extras(shop: Shop, channel: ShopChannel | None) -> tuple[str, list[str]]:
+    color, _position = widget_settings_from_config(channel.config if channel else None)
+    return color, starter_messages_for_widget(shop.starter_messages)
 
 
 def _resolve_visitor(
@@ -186,6 +217,19 @@ def _product_cards(
     return cards
 
 
+@router.get("/{shop_slug}/config", response_model=WidgetConfigOut)
+def widget_config(shop_slug: str, db: Session = Depends(get_session)):
+    shop = _get_shop(db, shop_slug)
+    channel = _web_channel(db, shop.id)
+    color, position = widget_settings_from_config(channel.config if channel else None)
+    return WidgetConfigOut(
+        shop_name=shop.name,
+        logo_url=shop.logo_url,
+        widget_color=color,
+        widget_position=position,
+    )
+
+
 @router.get("/{shop_slug}/session", response_model=SessionOut)
 def open_session(
     shop_slug: str,
@@ -195,6 +239,7 @@ def open_session(
 ):
     shop = _get_shop(db, shop_slug)
     identity, visitor_token = _resolve_visitor(request, response, shop, db)
+    color, starter_messages = _widget_extras(shop, _web_channel(db, shop.id))
 
     conversation = ChatService.current_conversation(db, identity)
     if conversation is None:
@@ -211,6 +256,8 @@ def open_session(
             stage=turn.stage,
             visitor_token=visitor_token,
             max_message_chars=settings.max_message_chars,
+            widget_color=color,
+            starter_messages=starter_messages,
         )
 
     return SessionOut(
@@ -222,6 +269,38 @@ def open_session(
         stage=(conversation.state or {}).get("stage", "browsing"),
         visitor_token=visitor_token,
         max_message_chars=settings.max_message_chars,
+        widget_color=color,
+        starter_messages=starter_messages,
+    )
+
+
+@router.post("/{shop_slug}/new", response_model=SessionOut)
+def new_conversation(
+    shop_slug: str,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_session),
+):
+    """Starts a fresh conversation for the current visitor (header "new chat" button) and
+    returns the same payload as /session, including the new welcome message."""
+    shop = _get_shop(db, shop_slug)
+    identity, visitor_token = _resolve_visitor(request, response, shop, db)
+    try:
+        turn = ChatService.start(db, identity, shop, None)
+    except QuotaExceeded as exc:
+        return _quota_response(response, exc)
+    color, starter_messages = _widget_extras(shop, _web_channel(db, shop.id))
+    return SessionOut(
+        shop_name=shop.name,
+        logo_url=shop.logo_url,
+        conversation_id=turn.conversation_id,
+        message=turn.text,
+        mode=turn.mode,
+        stage=turn.stage,
+        visitor_token=visitor_token,
+        max_message_chars=settings.max_message_chars,
+        widget_color=color,
+        starter_messages=starter_messages,
     )
 
 

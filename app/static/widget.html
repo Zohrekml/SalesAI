@@ -2,79 +2,216 @@
 <html lang="fa" dir="rtl">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>گفتگو با فروشگاه</title>
 <style>
-  :root { --brand: #2563eb; --ink: #111827; --muted: #6b7280; --line: #e5e7eb; --bg: #f8fafc; }
+  :root {
+    --brand: #c05a2e;
+    --ink: #1f2a2a;
+    --muted: #7c746c;
+    --line: rgba(31, 42, 42, .10);
+  }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body {
-    font-family: Tahoma, "Segoe UI", sans-serif;
-    background: var(--bg); color: var(--ink); display: flex; flex-direction: column;
+    font-family: "Vazirmatn", "Vazirmatn Variable", system-ui, "Segoe UI", Tahoma, sans-serif;
+    color: var(--ink);
+    background: #fdf8f3;
+    background: linear-gradient(180deg, color-mix(in srgb, var(--brand) 10%, #fff) 0%, #fffdfb 46%, #fffdfb 100%);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
   }
-  header {
-    display: flex; align-items: center; gap: 10px; padding: 12px 16px;
-    background: #fff; border-bottom: 1px solid var(--line);
+  .app { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 14px 16px 8px; flex: none;
   }
-  header img { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; }
-  header .name { font-weight: 700; font-size: 15px; }
-  header .status { font-size: 11px; color: #16a34a; }
-  #messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .avatar {
+    position: relative; width: 42px; height: 42px; border-radius: 50%; flex: none;
+    overflow: hidden; display: grid; place-items: center; font-weight: 800; font-size: 17px;
+    color: var(--brand); background: #f7e8de;
+    background: color-mix(in srgb, var(--brand) 15%, #fff);
+    border: 1px solid color-mix(in srgb, var(--brand) 18%, #fff);
+  }
+  .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .brand-text { min-width: 0; }
+  .name {
+    font-size: 15px; font-weight: 800; line-height: 1.35;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .status { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: #22c55e;
+    box-shadow: 0 0 0 3px rgba(34, 197, 94, .15);
+  }
+  .actions { display: flex; align-items: center; gap: 2px; flex: none; }
+  .icon-btn {
+    width: 34px; height: 34px; border: 0; border-radius: 10px; background: transparent;
+    color: #57534e; display: grid; place-items: center; cursor: pointer; padding: 0;
+    transition: background .15s ease, color .15s ease;
+  }
+  .icon-btn:hover { background: rgba(31, 42, 42, .07); color: var(--ink); }
+  .icon-btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--brand) 45%, #fff); outline-offset: 1px; }
+
+  #messages {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 10px 16px 6px;
+    display: flex; flex-direction: column; gap: 10px;
+    scrollbar-width: thin; scrollbar-color: rgba(31, 42, 42, .2) transparent;
+  }
+  #messages::-webkit-scrollbar { width: 6px; }
+  #messages::-webkit-scrollbar-thumb { background: rgba(31, 42, 42, .18); border-radius: 999px; }
+
   .row { display: flex; }
   .row.user { justify-content: flex-end; }
   .row.bot { justify-content: flex-start; }
   .bubble {
-    max-width: 85%; padding: 10px 12px; border-radius: 14px; line-height: 1.7;
-    font-size: 13px; white-space: pre-wrap; word-break: break-word;
-    box-shadow: 0 1px 2px rgba(0,0,0,.04);
+    max-width: 88%; padding: 10px 14px; border-radius: 16px 16px 16px 6px;
+    line-height: 1.95; font-size: 13.5px; white-space: pre-wrap; word-break: break-word;
   }
-  .user .bubble { background: var(--brand); color: #fff; border-bottom-left-radius: 4px; }
-  .bot .bubble { background: #fff; border: 1px solid var(--line); border-bottom-right-radius: 4px; }
-  .products { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .bot .bubble { background: #fff; border: 1px solid var(--line); box-shadow: 0 2px 8px rgba(31, 42, 42, .04); }
+  .user .bubble {
+    background: var(--brand); color: #fff; border-radius: 16px 16px 6px 16px;
+    box-shadow: 0 6px 16px color-mix(in srgb, var(--brand) 28%, transparent);
+  }
+  .bot .bubble.plain {
+    max-width: 100%; padding: 0; border: 0; border-radius: 0; background: transparent;
+    box-shadow: none; font-size: 14.5px; line-height: 2.05; color: var(--ink);
+  }
+
+  .chips { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+  .chip {
+    display: flex; align-items: center; gap: 8px; width: 100%; border: 1px solid transparent;
+    text-align: right; cursor: pointer; border-radius: 14px; padding: 11px 13px;
+    font: inherit; font-size: 13px; font-weight: 600; color: var(--brand);
+    color: color-mix(in srgb, var(--brand) 78%, var(--ink));
+    background: #fff; background: color-mix(in srgb, var(--brand) 8%, #fff);
+    box-shadow: 0 2px 8px rgba(31, 42, 42, .05);
+    transition: transform .15s ease, background .15s ease, box-shadow .15s ease;
+  }
+  .chip:hover {
+    transform: translateY(-1px); background: color-mix(in srgb, var(--brand) 12%, #fff);
+    box-shadow: 0 6px 16px rgba(31, 42, 42, .08);
+  }
+  .chip:focus-visible { outline: 2px solid color-mix(in srgb, var(--brand) 45%, #fff); outline-offset: 1px; }
+  .chip svg { flex: none; color: var(--brand); }
+
+  .products { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; white-space: normal; }
   .card {
-    display: flex; gap: 10px; padding: 8px; border: 1px solid var(--line);
-    border-radius: 10px; background: #fff; text-decoration: none; color: inherit;
+    display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--line);
+    border-radius: 14px; background: #fff; text-decoration: none; color: inherit;
+    transition: border-color .15s ease, transform .15s ease, box-shadow .15s ease;
   }
-  .card img { width: 56px; height: 56px; border-radius: 8px; object-fit: cover; flex: none; }
-  .card .info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-  .card .title { font-size: 12px; font-weight: 700; }
+  a.card:hover {
+    border-color: color-mix(in srgb, var(--brand) 45%, #fff); transform: translateY(-1px);
+    box-shadow: 0 6px 16px rgba(31, 42, 42, .07);
+  }
+  .card img { width: 58px; height: 58px; border-radius: 10px; object-fit: cover; flex: none; background: #f4ede6; }
+  .card .info { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+  .card .title { font-size: 12.5px; font-weight: 700; line-height: 1.6; }
   .card .meta { font-size: 11px; color: var(--muted); }
-  .card .price { font-size: 12px; color: var(--brand); font-weight: 700; }
-  .typing { display: inline-flex; gap: 4px; padding: 4px 2px; }
-  .typing span {
-    width: 6px; height: 6px; border-radius: 50%; background: #9ca3af; animation: blink 1.2s infinite;
-  }
+  .card .price { font-size: 12.5px; color: var(--brand); font-weight: 800; }
+
+  .typing { display: inline-flex; gap: 4px; padding: 4px 2px; align-items: center; }
+  .typing span { width: 6px; height: 6px; border-radius: 50%; background: #b9afa5; animation: blink 1.2s infinite; }
   .typing span:nth-child(2) { animation-delay: .2s; }
   .typing span:nth-child(3) { animation-delay: .4s; }
   @keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
-  form { display: flex; gap: 8px; padding: 12px; background: #fff; border-top: 1px solid var(--line); }
-  input {
-    flex: 1; min-width: 0; padding: 11px 14px; border: 1px solid var(--line);
-    border-radius: 10px; font: inherit; font-size: 13px; outline: none;
+
+  .notice {
+    margin: 0 14px 8px; padding: 8px 12px; border-radius: 12px; background: #fef2f2;
+    color: #b3261e; font-size: 12px; text-align: center; line-height: 1.8; flex: none;
   }
-  input:focus { border-color: var(--brand); }
-  button {
-    padding: 0 18px; border: 0; border-radius: 10px; background: var(--brand);
-    color: #fff; font: inherit; font-size: 13px; cursor: pointer;
+
+  .composer-wrap {
+    flex: none; padding: 6px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(180deg, rgba(255, 253, 251, 0) 0%, #fffdfb 34%);
   }
-  button:disabled { opacity: .5; cursor: default; }
-  .notice { font-size: 12px; color: #b91c1c; text-align: center; padding: 6px 16px; }
+  .composer {
+    display: flex; align-items: center; gap: 6px; background: #fff;
+    border: 1px solid color-mix(in srgb, var(--brand) 26%, #e9e1d8); border-radius: 999px;
+    padding: 6px 14px 6px 6px; margin: 0;
+    box-shadow: 0 8px 24px rgba(31, 42, 42, .08), 0 0 0 3px color-mix(in srgb, var(--brand) 6%, transparent);
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  .composer:focus-within {
+    border-color: color-mix(in srgb, var(--brand) 60%, #fff);
+    box-shadow: 0 8px 24px rgba(31, 42, 42, .10), 0 0 0 4px color-mix(in srgb, var(--brand) 10%, transparent);
+  }
+  .sparkle { display: flex; color: var(--brand); flex: none; }
+  #input {
+    flex: 1; min-width: 0; border: 0; outline: none; background: transparent;
+    font: inherit; font-size: 13.5px; padding: 9px 2px; color: var(--ink);
+  }
+  #input::placeholder { color: #a39a90; }
+  .send-btn {
+    flex: none; width: 38px; height: 38px; border: 0; border-radius: 50%; background: var(--brand);
+    color: #fff; display: grid; place-items: center; cursor: pointer; padding: 0;
+    transition: opacity .15s ease, transform .15s ease;
+    box-shadow: 0 4px 12px color-mix(in srgb, var(--brand) 35%, transparent);
+  }
+  .send-btn:hover:not(:disabled) { transform: scale(1.05); }
+  .send-btn:disabled { opacity: .38; cursor: default; box-shadow: none; }
+  .send-btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--brand) 45%, #fff); outline-offset: 2px; }
+  .footer { text-align: center; font-size: 10.5px; color: #a89f95; padding-top: 8px; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
-  <header>
-    <img id="logo" alt="" hidden>
-    <div>
-      <div class="name" id="shop-name">فروشگاه</div>
-      <div class="status" id="status">آنلاین</div>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="avatar" aria-hidden="true">
+        <img id="logo" alt="" hidden>
+        <span id="avatar-letter">ف</span>
+      </div>
+      <div class="brand-text">
+        <div class="name" id="shop-name">فروشگاه</div>
+        <div class="status"><span class="dot" aria-hidden="true"></span><span id="status">پاسخ‌گوی آنلاین</span></div>
+      </div>
+    </div>
+    <div class="actions">
+      <button type="button" id="expand" class="icon-btn" aria-label="بزرگ‌نمایی" title="بزرگ‌نمایی" aria-pressed="false">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/>
+          <path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>
+        </svg>
+      </button>
+      <button type="button" id="new-chat" class="icon-btn" aria-label="گفتگوی جدید" title="گفتگوی جدید">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+        </svg>
+      </button>
+      <button type="button" id="close" class="icon-btn" aria-label="بستن" title="بستن">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
     </div>
   </header>
+
   <main id="messages" aria-live="polite"></main>
   <div class="notice" id="notice" role="alert" hidden></div>
-  <form id="composer">
-    <input id="input" type="text" aria-label="متن پیام" placeholder="پیام خود را بنویسید..." autocomplete="off" maxlength="1500" dir="auto">
-    <button id="send" type="submit">ارسال</button>
-  </form>
+
+  <div class="composer-wrap">
+    <form id="composer" class="composer">
+      <span class="sparkle" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+          <path d="M12 2.5c.5 4.7 2.3 6.5 7 7-4.7.5-6.5 2.3-7 7-.5-4.7-2.3-6.5-7-7 4.7-.5 6.5-2.3 7-7z"/>
+          <path d="M19.3 15.4c.25 2.2 1.1 3.05 3.3 3.3-2.2.25-3.05 1.1-3.3 3.3-.25-2.2-1.1-3.05-3.3-3.3 2.2-.25 3.05-1.1 3.3-3.3z" opacity=".8"/>
+        </svg>
+      </span>
+      <input id="input" type="text" aria-label="متن پیام" placeholder="هر چی لازم داری، فقط بپرس" autocomplete="off" maxlength="1500" dir="auto" disabled>
+      <button id="send" type="submit" class="send-btn" aria-label="ارسال پیام" disabled>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>
+        </svg>
+      </button>
+    </form>
+    <div class="footer">قدرت گرفته از دستیار فروش هوشمند</div>
+  </div>
+</div>
 <script>
 (function () {
   "use strict";
@@ -91,13 +228,29 @@
   var shopName = document.getElementById("shop-name");
   var statusText = document.getElementById("status");
   var logo = document.getElementById("logo");
+  var avatarLetter = document.getElementById("avatar-letter");
   var notice = document.getElementById("notice");
-  var busy = false;
+  var newChatButton = document.getElementById("new-chat");
+  var expandButton = document.getElementById("expand");
+  var closeButton = document.getElementById("close");
+  var busy = true;
+  var expanded = false;
   // Visitor identity token: returned by /session and sent back on every request in a header,
   // so the embedded widget works even when third-party cookies are blocked (Safari, private
   // windows, etc.). sessionStorage is a convenience; the in-memory copy is enough per page.
   var visitorToken = null;
   try { visitorToken = window.sessionStorage.getItem(storageKey); } catch (e) { visitorToken = null; }
+
+  var CHIP_SPARKLE =
+    '<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">' +
+    '<path d="M12 2.5c.5 4.7 2.3 6.5 7 7-4.7.5-6.5 2.3-7 7-.5-4.7-2.3-6.5-7-7 4.7-.5 6.5-2.3 7-7z"/>' +
+    '<path d="M19.3 15.4c.25 2.2 1.1 3.05 3.3 3.3-2.2.25-3.05 1.1-3.3 3.3-.25-2.2-1.1-3.05-3.3-3.3 2.2-.25 3.05-1.1 3.3-3.3z" opacity=".8"/>' +
+    "</svg>";
+
+  function setBrandColor(value) {
+    if (typeof value !== "string" || !/^#[0-9a-fA-F]{6}$/.test(value.trim())) { return; }
+    document.documentElement.style.setProperty("--brand", value.trim().toLowerCase());
+  }
 
   function saveVisitorToken(token) {
     if (!token) { return; }
@@ -134,17 +287,52 @@
 
   function scrollDown() { messages.scrollTop = messages.scrollHeight; }
 
-  function addRow(role, text) {
+  function addRow(role, text, plain) {
     var row = document.createElement("div");
     row.className = "row " + role;
     var bubble = document.createElement("div");
-    bubble.className = "bubble";
+    bubble.className = "bubble" + (plain ? " plain" : "");
     bubble.dir = "auto";
     bubble.textContent = text;
     row.appendChild(bubble);
     messages.appendChild(row);
     scrollDown();
     return bubble;
+  }
+
+  function renderGreeting(text) {
+    return addRow("bot", text, true);
+  }
+
+  function clearChips() {
+    var chips = messages.querySelector(".chips");
+    if (chips) { chips.remove(); }
+  }
+
+  function renderChips(list) {
+    clearChips();
+    if (!Array.isArray(list) || !list.length) { return; }
+    var wrap = document.createElement("div");
+    wrap.className = "chips";
+    list.slice(0, 4).forEach(function (text) {
+      if (typeof text !== "string" || !text.trim()) { return; }
+      var chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "chip";
+      chip.innerHTML = CHIP_SPARKLE;
+      var label = document.createElement("span");
+      label.textContent = text;
+      chip.appendChild(label);
+      chip.addEventListener("click", function () {
+        if (busy) { return; }
+        clearChips();
+        send(text);
+      });
+      wrap.appendChild(chip);
+    });
+    if (!wrap.children.length) { return; }
+    messages.appendChild(wrap);
+    scrollDown();
   }
 
   function addProducts(bubble, products) {
@@ -203,16 +391,46 @@
     if (row) { row.remove(); }
   }
 
-  function setBusy(value) {
-    busy = value;
-    sendButton.disabled = value;
-    input.disabled = value;
+  function showNotice(message) {
+    notice.textContent = message;
+    notice.hidden = false;
   }
 
   function fail(message) {
-    notice.textContent = message;
-    notice.hidden = false;
+    showNotice(message);
     if (statusText) { statusText.textContent = "غیرفعال"; }
+    input.disabled = true;
+    sendButton.disabled = true;
+  }
+
+  function syncSend() {
+    sendButton.disabled = busy || !input.value.trim();
+  }
+
+  function setBusy(value) {
+    busy = value;
+    input.disabled = value;
+    syncSend();
+  }
+
+  function applySession(data) {
+    saveVisitorToken(data.visitor_token);
+    if (data.max_message_chars) { input.maxLength = data.max_message_chars; }
+    setBrandColor(data.widget_color);
+    shopName.textContent = data.shop_name || "فروشگاه";
+    avatarLetter.textContent = (data.shop_name || "ف").trim().charAt(0) || "ف";
+    var logoSrc = data.logo_url ? safeUrl(data.logo_url) : null;
+    if (logoSrc) {
+      logo.onerror = function () { logo.hidden = true; avatarLetter.hidden = false; };
+      logo.src = logoSrc;
+      logo.hidden = false;
+      avatarLetter.hidden = true;
+    } else {
+      logo.hidden = true;
+      avatarLetter.hidden = false;
+    }
+    renderGreeting(data.message);
+    renderChips(data.starter_messages || []);
   }
 
   async function loadSession() {
@@ -221,19 +439,52 @@
         credentials: "same-origin",
         headers: visitorHeaders()
       });
-      var data = await response.json();
+      var data = await response.json().catch(function () { return null; });
       if (!response.ok) {
         fail(messageToText(data && data.detail, "گفتگو در دسترس نیست."));
         return;
       }
-      saveVisitorToken(data.visitor_token);
-      if (data.max_message_chars) { input.maxLength = data.max_message_chars; }
-      shopName.textContent = data.shop_name || "فروشگاه";
-      var logoSrc = data.logo_url ? safeUrl(data.logo_url) : null;
-      if (logoSrc) { logo.src = logoSrc; logo.hidden = false; }
-      addRow("bot", data.message);
+      applySession(data);
+      setBusy(false);
+      if (window.matchMedia && window.matchMedia("(min-width: 641px)").matches) {
+        try { input.focus(); } catch (e) { /* ignore */ }
+      }
     } catch (e) {
       fail("ارتباط با سرور برقرار نشد.");
+    }
+  }
+
+  function reloadSession() {
+    messages.innerHTML = "";
+    notice.hidden = true;
+    setBusy(true);
+    loadSession();
+  }
+
+  async function startNewChat() {
+    if (busy) { return; }
+    setBusy(true);
+    notice.hidden = true;
+    try {
+      var response = await fetch(api + "/new", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: visitorHeaders()
+      });
+      var data = await response.json().catch(function () { return null; });
+      if (!response.ok) {
+        setBusy(false);
+        showNotice(messageToText(data && data.detail, "شروع گفتگوی جدید ممکن نشد."));
+        return;
+      }
+      messages.innerHTML = "";
+      if (statusText) { statusText.textContent = "پاسخ‌گوی آنلاین"; }
+      applySession(data);
+      setBusy(false);
+      input.focus();
+    } catch (e) {
+      setBusy(false);
+      showNotice("ارتباط با سرور برقرار نشد.");
     }
   }
 
@@ -253,6 +504,7 @@
   }
 
   async function send(text) {
+    clearChips();
     addRow("user", text);
     setBusy(true);
     showTyping();
@@ -269,7 +521,7 @@
           var errData = await response.json().catch(function () { return null; });
           hideTyping();
           addRow("bot", messageToText(errData && errData.detail, "خطا در ارسال پیام. لطفاً دوباره تلاش کنید."));
-          if (response.status === 409) { setTimeout(loadSession, 800); }
+          if (response.status === 409) { setTimeout(reloadSession, 800); }
           return;
         }
         hideTyping();
@@ -317,11 +569,11 @@
         headers: visitorHeaders(),
         body: JSON.stringify({ message: text })
       });
-      var data = await fallbackResponse.json();
+      var data = await fallbackResponse.json().catch(function () { return null; });
       hideTyping();
       if (!fallbackResponse.ok) {
         addRow("bot", messageToText(data && data.detail, "خطا در ارسال پیام. لطفاً دوباره تلاش کنید."));
-        if (fallbackResponse.status === 409) { setTimeout(loadSession, 800); }
+        if (fallbackResponse.status === 409) { setTimeout(reloadSession, 800); }
         return;
       }
       saveVisitorToken(data.visitor_token);
@@ -347,6 +599,28 @@
     send(text);
   });
 
+  input.addEventListener("input", syncSend);
+
+  newChatButton.addEventListener("click", function () { startNewChat(); });
+
+  expandButton.addEventListener("click", function () {
+    expanded = !expanded;
+    expandButton.setAttribute("aria-pressed", expanded ? "true" : "false");
+    var label = expanded ? "کوچک‌نمایی" : "بزرگ‌نمایی";
+    expandButton.title = label;
+    expandButton.setAttribute("aria-label", label);
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "salesassistant:expand", expanded: expanded }, "*");
+    }
+  });
+
+  closeButton.addEventListener("click", function () {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "salesassistant:close" }, "*");
+    }
+  });
+
+  setBusy(true);
   loadSession();
 })();
 </script>

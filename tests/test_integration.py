@@ -227,6 +227,95 @@ class WidgetFlowTest(IntegrationTestCase):
         with SessionLocal() as session:
             self.assertEqual(session.query(ChannelIdentity).count(), 1)
 
+    def test_widget_appearance_settings_and_config_endpoint(self) -> None:
+        defaults = self.client.get("/api/shop/channels/web", headers=self._auth_headers()).json()
+        self.assertEqual(defaults["widget_color"], "#c05a2e")
+        self.assertEqual(defaults["widget_position"], "right")
+
+        update = self.client.put(
+            "/api/shop/channels/web",
+            headers=self._auth_headers(),
+            json={
+                "is_active": True,
+                "allowed_origins": ["https://shop.example.com"],
+                "widget_color": "#1F4E5A",
+                "widget_position": "left",
+            },
+        )
+        self.assertEqual(update.status_code, 200, update.text)
+        self.assertEqual(update.json()["widget_color"], "#1f4e5a")
+        self.assertEqual(update.json()["widget_position"], "left")
+
+        config = self.client.get(
+            "/api/widget/test-shop/config", headers={"Origin": "https://shop.example.com"}
+        )
+        self.assertEqual(config.status_code, 200, config.text)
+        self.assertEqual(
+            config.json(),
+            {
+                "shop_name": "فروشگاه تست",
+                "logo_url": None,
+                "widget_color": "#1f4e5a",
+                "widget_position": "left",
+            },
+        )
+
+        # Omitting appearance fields keeps the saved values.
+        kept = self.client.put(
+            "/api/shop/channels/web",
+            headers=self._auth_headers(),
+            json={"is_active": True, "allowed_origins": ["https://shop.example.com"]},
+        )
+        self.assertEqual(kept.json()["widget_color"], "#1f4e5a")
+        self.assertEqual(kept.json()["widget_position"], "left")
+
+        for bad in (
+            {"widget_color": "red"},
+            {"widget_color": "#12345"},
+            {"widget_position": "top"},
+        ):
+            with self.subTest(bad=bad):
+                rejected = self.client.put(
+                    "/api/shop/channels/web",
+                    headers=self._auth_headers(),
+                    json={"is_active": True, "allowed_origins": [], **bad},
+                )
+                self.assertEqual(rejected.status_code, 422, rejected.text)
+
+    def test_session_returns_starter_messages_and_new_chat_starts_fresh_conversation(self) -> None:
+        with SessionLocal() as session:
+            shop = session.get(Shop, self.shop_id)
+            shop.starter_messages = [
+                "تخفیف دارید؟",
+                "هزینهٔ ارسال چقدر است؟",
+                "How can I help you?",
+            ]
+            session.commit()
+
+        first = self._open_session()
+        self.assertEqual(
+            first["starter_messages"], ["تخفیف دارید؟", "هزینهٔ ارسال چقدر است؟"]
+        )
+        self.assertEqual(first["widget_color"], "#c05a2e")
+
+        new_chat = self.client.post(
+            "/api/widget/test-shop/new",
+            headers={"X-Visitor-Token": first["visitor_token"]},
+        )
+        self.assertEqual(new_chat.status_code, 200, new_chat.text)
+        data = new_chat.json()
+        self.assertNotEqual(data["conversation_id"], first["conversation_id"])
+        self.assertEqual(data["message"], "سلام از فروشگاه تست")
+        self.assertEqual(
+            data["starter_messages"], ["تخفیف دارید؟", "هزینهٔ ارسال چقدر است؟"]
+        )
+
+        resumed = self.client.get(
+            "/api/widget/test-shop/session",
+            headers={"X-Visitor-Token": data["visitor_token"]},
+        ).json()
+        self.assertEqual(resumed["conversation_id"], data["conversation_id"])
+
     def test_session_falls_back_when_welcome_llm_is_unavailable(self) -> None:
         from app.core.chat import DEFAULT_WELCOME
 
