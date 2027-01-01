@@ -43,6 +43,8 @@ type TelegramChannel = {
   telegram_code: string;
   start_link: string | null;
   shop_slug: string;
+  bale_bot_username?: string | null;
+  bale_start_link?: string | null;
 };
 
 type WebChannel = {
@@ -451,6 +453,64 @@ export default function OnboardingWizard({
                 </ol>
               </CardContent>
             </Card>
+
+            {telegram?.bale_start_link && (
+              <Card>
+                <CardHeader>
+                  <div className="flex items-start gap-3">
+                    <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                      <Send className="size-5" />
+                    </span>
+                    <div>
+                      <CardTitle className="text-base">بازوی بله (اختیاری)</CardTitle>
+                      <CardDescription>
+                        اگر مشتری‌های شما از پیام‌رسان بله استفاده می‌کنند، همین لینک بازوی فروشگاه
+                        شما در بله است.
+                      </CardDescription>
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <Input
+                      readOnly
+                      dir="ltr"
+                      value={telegram.bale_start_link}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="h-9 flex-1 bg-muted/40 font-mono text-xs"
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() =>
+                          void copyValue(telegram.bale_start_link!, "لینک بله کپی شد")
+                        }
+                      >
+                        <Copy />
+                        کپی لینک
+                      </Button>
+                      <Button
+                        type="button"
+                        nativeButton={false}
+                        render={
+                          <a href={telegram.bale_start_link} target="_blank" rel="noreferrer" />
+                        }
+                      >
+                        <ExternalLink />
+                        باز کردن در بله
+                      </Button>
+                    </div>
+                  </div>
+                  {telegram.bale_bot_username && (
+                    <p className="text-xs text-muted-foreground">
+                      بازو: <span dir="ltr">@{telegram.bale_bot_username}</span> · همان کد
+                      اختصاصی فروشگاه (<span dir="ltr" className="font-mono">{telegram.telegram_code}</span>)
+                    </p>
+                  )}
+                </CardContent>
+              </Card>
+            )}
 
             <Card>
               <CardHeader>

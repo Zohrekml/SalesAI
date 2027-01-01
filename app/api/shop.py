@@ -215,6 +215,8 @@ class TelegramChannelOut(BaseModel):
     telegram_code: str
     start_link: str | None
     shop_slug: str
+    bale_bot_username: str | None = None
+    bale_start_link: str | None = None
 
 
 def _resolve_bot_username() -> str | None:
@@ -272,11 +274,19 @@ def get_telegram_channel(
     start_link = (
         f"https://t.me/{username}?start={quote(shop.telegram_code)}" if username else None
     )
+    bale_username = settings.bale_bot_username.strip().lstrip("@") or None
+    bale_start_link = (
+        f"https://ble.ir/{bale_username}?start={quote(shop.telegram_code)}"
+        if bale_username
+        else None
+    )
     return TelegramChannelOut(
         bot_username=username,
         telegram_code=shop.telegram_code,
         start_link=start_link,
         shop_slug=shop.slug,
+        bale_bot_username=bale_username,
+        bale_start_link=bale_start_link,
     )
 
 

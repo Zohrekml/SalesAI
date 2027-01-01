@@ -1,5 +1,6 @@
 import logging
 import time
+from contextvars import ContextVar
 
 from sqlalchemy import select
 from telegram import (
@@ -40,6 +41,20 @@ from app.db.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The same handlers serve both Telegram and Bale. A Bale runner sets this context variable to
+# ChannelType.bale before dispatching an update; Telegram handlers keep the default and are
+# unaffected (each process has its own context).
+_bot_channel: ContextVar[ChannelType] = ContextVar("bot_channel", default=ChannelType.telegram)
+
+
+def set_current_channel(channel: ChannelType) -> None:
+    _bot_channel.set(channel)
+
+
+def current_channel() -> ChannelType:
+    return _bot_channel.get()
+
 
 LIST_ALL_TARGET_KEYWORDS = ("محصول", "کالا")
 LIST_ALL_QUANTIFIER_KEYWORDS = ("همه", "تمام", "کل", "لیست", "چیا")
@@ -255,7 +270,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     try:
         shop, product = resolve_start_payload(session, payload)
         if shop is None and payload is None:
-            if ChatService.find_active(session, ChannelType.telegram, str(update.effective_user.id)):
+            if ChatService.find_active(session, current_channel(), str(update.effective_user.id)):
                 # User has an ongoing conversation but re-sent /start with no slug — keep
                 # going there instead of erroring, no need to re-share the shop's deep link.
                 await update.message.reply_text(
@@ -272,7 +287,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         identity = ChatService.get_or_create_identity(
             session,
             shop,
-            ChannelType.telegram,
+            current_channel(),
             str(update.effective_user.id),
             display_name=update.effective_user.full_name,
         )
@@ -312,7 +327,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     session = SessionLocal()
     try:
-        active = ChatService.find_active(session, ChannelType.telegram, str(update.effective_user.id))
+        active = ChatService.find_active(session, current_channel(), str(update.effective_user.id))
         if active is None:
             await update.message.reply_text(
                 "لطفاً ابتدا از لینک فروشگاه یا محصول وارد شوید (/start <لینک>)."
@@ -416,7 +431,7 @@ async def newchat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     session = SessionLocal()
     try:
         active = ChatService.find_active(
-            session, ChannelType.telegram, str(update.effective_user.id)
+            session, current_channel(), str(update.effective_user.id)
         )
         if active is None:
             await update.message.reply_text(NEED_START_TEXT)
@@ -441,7 +456,7 @@ async def history_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     session = SessionLocal()
     try:
         active = ChatService.find_active(
-            session, ChannelType.telegram, str(update.effective_user.id)
+            session, current_channel(), str(update.effective_user.id)
         )
         if active is None:
             await update.message.reply_text(NEED_START_TEXT)
@@ -481,7 +496,7 @@ async def usage_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     session = SessionLocal()
     try:
         active = ChatService.find_active(
-            session, ChannelType.telegram, str(update.effective_user.id)
+            session, current_channel(), str(update.effective_user.id)
         )
         if active is None:
             await update.message.reply_text(NEED_START_TEXT)
@@ -521,7 +536,7 @@ async def nav_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         except ValueError:
             return
         active = ChatService.find_active(
-            session, ChannelType.telegram, str(update.effective_user.id)
+            session, current_channel(), str(update.effective_user.id)
         )
         if active is None:
             return
@@ -545,7 +560,7 @@ async def catalog_callback_handler(update: Update, context: ContextTypes.DEFAULT
     await query.edit_message_reply_markup(reply_markup=None)
     session = SessionLocal()
     try:
-        active = ChatService.find_active(session, ChannelType.telegram, str(update.effective_user.id))
+        active = ChatService.find_active(session, current_channel(), str(update.effective_user.id))
         if active is None:
             return
         _, conversation = active

@@ -38,6 +38,7 @@ class MessageRole(str, enum.Enum):
 
 class ChannelType(str, enum.Enum):
     telegram = "telegram"
+    bale = "bale"
     web = "web"
 
 

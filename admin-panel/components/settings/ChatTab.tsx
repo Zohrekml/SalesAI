@@ -15,6 +15,12 @@ import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ConversationSummary, ConversationMessage } from "@/components/settings/types";
 
+function channelLabel(channel: string): string {
+  if (channel === "web") return "سایت";
+  if (channel === "bale") return "بله";
+  return "تلگرام";
+}
+
 export default function ChatTab({ initialConversations }: { initialConversations: ConversationSummary[] }) {
   const [openId, setOpenId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
@@ -61,7 +67,7 @@ export default function ChatTab({ initialConversations }: { initialConversations
                       : c.telegram_user_id ?? "—"}
                   </TableCell>
                   <TableCell className="text-muted-foreground">
-                    {c.channel === "web" ? "سایت" : "تلگرام"}
+                    {channelLabel(c.channel)}
                   </TableCell>
                   <TableCell>{c.mode === "sales" ? "فروش" : "مشاوره"}</TableCell>
                   <TableCell className="text-muted-foreground">{c.product_title ?? "—"}</TableCell>

@@ -11,6 +11,7 @@ Shop owners self-register and manage their catalog, FAQs, bot personality, and w
 
 - **Channel-neutral chat core** (`app/core/chat.py`) — resolves visitor identities (`EndUser` + per-shop `ChannelIdentity`), opens conversations, runs turns through the orchestrator, and enforces plan quotas (`app/core/quota.py`, `app/core/plans.py`) with token accounting (`app/ai/usage.py`).
 - **Telegram bot** (`python-telegram-bot`) — entry point for Telegram customers (`app/bot/`).
+- **Bale bot (Iranian messenger)** (`app/bot/bale.py`, `scripts/run_bale_bot.py`) — Bale's Bot API is based on Telegram's (`https://tapi.bale.ai/bot<token>/METHOD`), so a small httpx client long-polls `getUpdates` and feeds updates into the same shared handlers through lightweight python-telegram-bot-compatible shims; only the channel differs (`ChannelType.bale`, selected with a context variable so Telegram keeps its default). The same shop deep-link code works on Bale: `https://ble.ir/<bale_bot_username>?start=<telegram_code>`. Create a bot with `@botfather` inside Bale, set `BALE_BOT_TOKEN` (and optionally `BALE_BOT_USERNAME`), then run `python scripts\run_bale_bot.py`. Both messengers can run side by side, and conversations/usage from Bale are stored with channel `bale` (shown as «بله» in the panels).
 - **Website widget** — `GET /embed/{shop_slug}` (embeddable chat page), `/widget.js` (loader snippet), and `/api/widget/{shop_slug}/session`, `/message`, `/stream` (SSE progressive replies), `/new` (fresh conversation for the header "new chat" button) and `/config` (public appearance for the launcher). `widget.js` renders a Shadow-DOM launcher bubble (sparkle icon, per-shop color and bottom-left/right position from `ShopChannel.config`, overridable with `data-color`/`data-position`) that lazily opens an iframe panel; the embed page shows the shop name/logo, quick-reply chips from `starter_messages`, product cards, an expand toggle and a close button that message the host page. Appearance (`widget_color`, `widget_position`) is edited in the panel's **ویجت سایت** tab via `PUT /api/shop/channels/web`. The embed page is denied from being framed until the owner adds allowed origins (`ShopChannel.allowed_origins`, CSP `frame-ancestors`). Visitor identity is a signed, shop-bound token returned by `/session` and sent back in `X-Visitor-Token` (cookie fallback), so embedded chat keeps working even where third-party cookies are blocked.
 - **FastAPI backend** (`app/main.py`, `app/api/`) — admin auth, shop/product/FAQ CRUD, Excel import, image uploads, web-channel config (`/api/shop/channels/web`), usage reporting (`/api/usage`), and purchase-click redirects (`/r/{event_id}` for Telegram links, `/r/p/{product_id}` for widget product cards; widget clicks are only recorded with a signed checkout token).
 - **LangGraph orchestrator** (`app/orchestrator/`) — classifies intent each turn and fans out into parallel retrieval branches (vector search, SQL filters, shop-info lookup) before generating a reply. See `langgraph.json` / `scripts/visualize_graph.py`.
@@ -21,7 +22,7 @@ Shop owners self-register and manage their catalog, FAQs, bot personality, and w
 - **Long-conversation memory** — the orchestrator keeps a running summary in `Conversation.state`/Redis. Once more than `SUMMARY_TRIGGER_MESSAGES` messages are not yet summarized, all but the newest `SUMMARY_KEEP_RECENT` are folded into the summary with one LLM call (`allow_stream=False`, metered like any other call); the summary is injected as a leading system message on later turns. Failed summarization keeps the previous summary and never fails the customer's turn.
 - **Admin panel** (`admin-panel/`, Next.js) — public landing page (`/`) and pricing/lead page (`/pricing`); the shop-owner dashboard (`/dashboard`) with usage/quota/cost card and subscription end date, products, FAQs, business info/personality, Excel bulk upload, "ویجت سایت" settings tab, an **آزمایشگاه (Playground)** page for owners to message their own assistant and inspect the extracted state/filters/products/cost of each turn (excluded from customer reports, still counted against quota), and conversation reports (Telegram + website visitors). `/platform` is a separate platform-admin panel (own login/cookie) for shops, plans, leads and manual subscription activation/cancellation.
 - **Onboarding wizard** (`/onboarding`, `components/onboarding/OnboardingWizard.tsx`) — after registering, a new shop is sent to a 4-step wizard: business info (name/description/categories/support → `PATCH /api/shop`), channels (Telegram deep link + website widget snippet), first products/FAQs (reuses the product/FAQ dialogs and respects plan caps), and a summary that completes onboarding (`POST /api/shop/onboarding/complete`). The dashboard redirects incomplete shops back to the wizard; owners can skip and finish later, and revisit the wizard from the sidebar. `shops.onboarding_completed_at` records completion.
-- **Telegram deep links** — because Telegram only allows `A-Z a-z 0-9 _ -` in `?start=` parameters, every shop gets a random 10-char hex `telegram_code` (generated at registration or lazily at `GET /api/shop/channels/telegram`) and the wizard shows `https://t.me/<bot_username>?start=<code>`. `resolve_start_payload` accepts either the code or the legacy slug (`code__product_slug` also works for sales links). The bot username comes from `TELEGRAM_BOT_USERNAME` when set, otherwise one `getMe` call cached in Redis.
+- **Telegram deep links** — because Telegram only allows `A-Z a-z 0-9 _ -` in `?start=` parameters, every shop gets a random 10-char hex `telegram_code` (generated at registration or lazily at `GET /api/shop/channels/telegram`) and the wizard shows `https://t.me/<bot_username>?start=<code>`. `resolve_start_payload` accepts either the code or the legacy slug (`code__product_slug` also works for sales links). The bot username comes from `TELEGRAM_BOT_USERNAME` when set, otherwise one `getMe` call cached in Redis. When `BALE_BOT_USERNAME` is set, the same channel endpoint also returns `bale_bot_username` and `bale_start_link` (`https://ble.ir/<username>?start=<code>`), and the onboarding wizard shows a Bale card next to the Telegram card.
 - **Plans, subscriptions & leads** (`app/api/public.py`, `app/api/platform.py`, `app/core/plans.py`) — sellable plans are stored in the `plans` table (monthly price, 3/12-month discounts, turns/rate limits, product/FAQ caps) and exposed publicly via `GET /api/public/plans`. Pricing-page requests are stored as leads (`POST /api/public/leads`, per-IP rate limited, optional Telegram notification) and followed up in the platform panel. A subscription copies every plan limit at activation time (`subscriptions`), so later plan edits don't change what a shop already bought; `effective_plan()` resolves the active subscription first, then falls back to free for shops that ever had a subscription (expired/cancelled), else the legacy `shops.plan` column. Product/FAQ creation and bulk uploads enforce the effective plan's `max_products`/`max_faqs` (`0` = unlimited).
 - **Arvan S3-compatible storage** — product/shop image uploads (`app/core/storage.py`).
 
@@ -31,7 +32,7 @@ Shop owners self-register and manage their catalog, FAQs, bot personality, and w
 app/
   ai/            # LLM client, prompts, embeddings, deterministic "tool" functions, usage meter
   api/           # FastAPI routers: auth, shop, products, faqs, uploads, reports, usage, widget, conversations, public, platform
-  bot/           # Telegram handlers (/start, /newchat, /history, /usage, catalog callbacks) and client
+  bot/           # Shared bot handlers (/start, /newchat, /history, /usage, catalog callbacks), Telegram client and Bale adapter
   core/          # chat service, quota/plans/subscriptions, origins/visitor/checkout signing, catalog/search, caches, storage, security
   db/            # SQLAlchemy models and session setup
   orchestrator/  # LangGraph state machine (intent analysis, retrieval fan-out, reply generation)
@@ -39,7 +40,7 @@ app/
   static/        # widget.html and widget.js
 alembic/         # database migrations (0001–0013)
 admin-panel/     # Next.js public site + shop-owner dashboard + platform-admin panel
-scripts/         # run_bot.py, create_shop.py, create_platform_admin.py, visualize_graph.py
+scripts/         # run_bot.py, run_bale_bot.py, create_shop.py, create_platform_admin.py, visualize_graph.py
 tests/           # unit tests + integration tests (Postgres/Redis) + evals/ (Persian quality eval harness)
 ```
 
@@ -68,7 +69,8 @@ alembic upgrade head            # applies migrations 0001–0013
 
 python -m app.seed.seed_data    # optional: sample shop + products, prints test links
 python scripts\create_platform_admin.py --username admin --password "YourStrongPass123"  # platform panel login
-python scripts\run_bot.py       # runs the bot (long polling)
+python scripts\run_bot.py       # runs the Telegram bot (long polling)
+python scripts\run_bale_bot.py  # optional: runs the Bale bot (needs BALE_BOT_TOKEN from @botfather in Bale)
 ```
 
 Run the HTTP API in a separate terminal (use the port from `PUBLIC_BASE_URL`; the default is 8000):
@@ -140,6 +142,7 @@ Limits are enforced per shop before any LLM call (`app/core/quota.py`). Only cus
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather |
 | `TELEGRAM_BOT_USERNAME` | Optional @BotFather username without `@` (e.g. `SalesiAssistantBot`), used to build Telegram deep links (`https://t.me/<username>?start=<telegram_code>`) on the onboarding page without a network call. When empty, the API calls Telegram `getMe` once (via `TELEGRAM_PROXY` if set) and caches the username in Redis for an hour |
 | `TELEGRAM_PROXY` | Optional HTTP/SOCKS proxy for the bot when `api.telegram.org` is not directly reachable (e.g. `http://127.0.0.1:7890`); SOCKS5 URLs also need `pip install "httpx[socks]"` |
+| `BALE_BOT_TOKEN` / `BALE_BOT_USERNAME` | Bale (Iranian messenger) bot token from `@botfather` in Bale and its public username without `@`. Leave the token empty to keep Bale disabled; the username builds `https://ble.ir/<username>?start=<telegram_code>` links on the onboarding page (Bale's Bot API lives at `https://tapi.bale.ai/bot<token>/METHOD` and is Telegram-compatible) |
 | `PLATFORM_ADMIN_TELEGRAM_CHAT_ID` | Optional Telegram chat id notified whenever a new lead is submitted from the pricing page (uses the same bot token/proxy; leave empty to disable) |
 | `DATABASE_URL` | Postgres connection string |
 | `REDIS_URL` | Redis connection string |

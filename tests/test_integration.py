@@ -11,6 +11,7 @@ Local run on Windows (after `docker compose up -d` and creating a `sales_assista
     $env:TEST_DATABASE_URL="postgresql+psycopg://postgres:postgres@localhost:5432/sales_assistant_test"
     .venv\\Scripts\\python.exe -m unittest discover -s tests -p "test_integration*.py" -v
 """
+import asyncio
 import json
 import os
 import sys
@@ -1394,7 +1395,10 @@ class OnboardingFlowTest(IntegrationTestCase):
         self.assertIsNone(shop_data["onboarding_completed_at"])
         self.assertNotIn("telegram_code", shop_data)
 
-        with patch.object(settings, "telegram_bot_username", "SalesBot"):
+        with (
+            patch.object(settings, "telegram_bot_username", "SalesBot"),
+            patch.object(settings, "bale_bot_username", "BaleSalesBot"),
+        ):
             tg = self.client.get("/api/shop/channels/telegram", headers=headers)
         self.assertEqual(tg.status_code, 200, tg.text)
         data = tg.json()
@@ -1402,6 +1406,11 @@ class OnboardingFlowTest(IntegrationTestCase):
         self.assertRegex(data["telegram_code"], r"^[0-9a-f]{10}$")
         self.assertEqual(
             data["start_link"], f"https://t.me/SalesBot?start={data['telegram_code']}"
+        )
+        self.assertEqual(data["bale_bot_username"], "BaleSalesBot")
+        self.assertEqual(
+            data["bale_start_link"],
+            f"https://ble.ir/BaleSalesBot?start={data['telegram_code']}",
         )
 
         product_payload = {
@@ -1444,6 +1453,120 @@ class OnboardingFlowTest(IntegrationTestCase):
 
         me = self.client.get("/api/me", headers=headers).json()
         self.assertEqual(me["onboarding_completed_at"], completed_at)
+
+
+class _BaleFakeAPI:
+    """Collects outgoing Bale API calls; enough of the BaleAPI surface for the shared handlers."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.answers: list[tuple[str, str | None]] = []
+
+    async def send_message(self, chat_id, text, reply_markup=None):
+        self.calls.append(
+            ("sendMessage", {"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+        )
+        return {"message_id": len(self.calls)}
+
+    async def send_photo(self, chat_id, photo, caption=None, reply_markup=None):
+        self.calls.append(
+            ("sendPhoto", {"chat_id": chat_id, "photo": photo, "caption": caption})
+        )
+        return {"message_id": len(self.calls)}
+
+    async def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+        self.calls.append(
+            (
+                "editMessageReplyMarkup",
+                {"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup},
+            )
+        )
+        return True
+
+    async def answer_callback_query(self, callback_query_id, text=None):
+        self.answers.append((callback_query_id, text))
+        return True
+
+
+class BaleBotFlowTest(IntegrationTestCase):
+    def test_bale_start_message_usage_history_and_resume_callback(self) -> None:
+        from app.bot import handlers as bot_handlers
+        from app.bot.bale import BaleBotRunner
+
+        with SessionLocal() as session:
+            shop = session.get(Shop, self.shop_id)
+            shop.telegram_code = "bale123456"
+            session.commit()
+
+        bot_handlers._last_message_at.clear()
+        api = _BaleFakeAPI()
+        runner = BaleBotRunner(api)
+
+        def message_update(update_id: int, text: str, user_id: int = 777) -> dict:
+            return {
+                "update_id": update_id,
+                "message": {
+                    "message_id": 100 + update_id,
+                    "from": {"id": user_id, "first_name": "مشتری", "last_name": "بله"},
+                    "chat": {"id": user_id, "type": "private"},
+                    "text": text,
+                },
+            }
+
+        async def scenario() -> None:
+            await runner.handle_update(message_update(1, "/start bale123456"))
+            await runner.handle_update(message_update(2, "سلام"))
+            await runner.handle_update(message_update(3, "/usage"))
+            await runner.handle_update(message_update(4, "/history"))
+            history_markup = api.calls[-1][1]["reply_markup"]
+            button_data = history_markup["inline_keyboard"][0][0]["callback_data"]
+            self.assertTrue(button_data.startswith("nav:resume:"))
+            await runner.handle_update(
+                {
+                    "update_id": 5,
+                    "callback_query": {
+                        "id": "cbq-1",
+                        "from": {"id": 777, "first_name": "مشتری"},
+                        "message": {"message_id": 200, "chat": {"id": 777, "type": "private"}},
+                        "data": button_data,
+                    },
+                }
+            )
+
+        with patch("app.core.chat.run_turn", return_value="پاسخ آزمایشی بله"):
+            asyncio.run(scenario())
+
+        sent_texts = [payload["text"] for name, payload in api.calls if name == "sendMessage"]
+        self.assertEqual(sent_texts[0], "سلام از فروشگاه تست")
+        self.assertIn("پاسخ آزمایشی بله", sent_texts)
+        usage_text = next(text for text in sent_texts if "مصرف و سهمیه" in text)
+        self.assertIn("پلن: رایگان", usage_text)
+        self.assertTrue(any("یکی از گفتگوهای قبلی" in text for text in sent_texts))
+        self.assertEqual(api.answers, [("cbq-1", None)])
+        # BaleAPI turns the None markup into an empty inline keyboard on the wire (unit-tested in
+        # test_bale_bot); the fake API below sees the proxy's raw argument.
+        self.assertTrue(
+            any(
+                name == "editMessageReplyMarkup"
+                and payload["reply_markup"] in (None, {"inline_keyboard": []})
+                for name, payload in api.calls
+            )
+        )
+        self.assertTrue(any("این گفتگو فعال شد" in text for text in sent_texts))
+
+        with SessionLocal() as session:
+            identity = session.query(ChannelIdentity).one()
+            self.assertEqual(identity.channel, ChannelType.bale)
+            self.assertEqual(identity.external_id, "777")
+            end_user = session.get(EndUser, identity.end_user_id)
+            self.assertEqual(end_user.display_name, "مشتری بله")
+            conversations = session.query(Conversation).all()
+            self.assertEqual(len(conversations), 1)
+            self.assertEqual(conversations[0].telegram_user_id, 777)
+            records = session.query(UsageRecord).all()
+            kinds = sorted(record.kind for record in records)
+            self.assertEqual(kinds, ["turn", "welcome"])
+            self.assertTrue(all(record.channel == ChannelType.bale for record in records))
 
 
 @requires_integration

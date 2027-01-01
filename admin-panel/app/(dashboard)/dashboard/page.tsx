@@ -53,6 +53,12 @@ type Usage = {
   subscription_ends_at?: string | null;
 };
 
+function channelLabel(channel: string): string {
+  if (channel === "web") return "سایت";
+  if (channel === "bale") return "بله";
+  return "تلگرام";
+}
+
 function QuotaBar({ label, value, limit }: { label: string; value: number; limit: number }) {
   const percent = limit > 0 ? Math.min(100, Math.round((value / limit) * 100)) : 0;
   return (
@@ -233,7 +239,7 @@ export default async function DashboardPage() {
                     {c.channel === "web" ? "مشتری سایت" : c.telegram_user_id ?? "—"}
                   </TableCell>
                   <TableCell className="text-muted-foreground">
-                    {c.channel === "web" ? "سایت" : "تلگرام"}
+                    {channelLabel(c.channel)}
                   </TableCell>
                   <TableCell>
                     <Badge variant={c.mode === "sales" ? "default" : "secondary"}>

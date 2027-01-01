@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     # Optional @BotFather username (without @). When empty the app asks Telegram getMe once and
     # caches the answer; setting it avoids any network call on the onboarding page.
     telegram_bot_username: str = ""
+    # Bale (Iranian messenger) bot, whose Bot API is based on Telegram's Bot API. Leave the token
+    # empty to keep Bale disabled; the username is used to build https://ble.ir/<bot>?start=...
+    # deep links on the onboarding page (e.g. SalesAssistantBot).
+    bale_bot_token: str = ""
+    bale_bot_username: str = ""
+    bale_api_base: str = "https://tapi.bale.ai/bot"
     database_url: str
     redis_url: str = "redis://localhost:6379/0"
     public_base_url: str = "http://localhost:8000"

@@ -230,7 +230,9 @@ class ChatService:
             shop_id=shop.id,
             channel_identity_id=identity.id,
             telegram_user_id=(
-                int(identity.external_id) if identity.channel == ChannelType.telegram else None
+                int(identity.external_id)
+                if identity.channel in (ChannelType.telegram, ChannelType.bale)
+                else None
             ),
             mode=mode,
             product_id=product.id if product else None,
